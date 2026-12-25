@@ -432,7 +432,7 @@ async fn claim_refresh(id: String, force: Option<bool>) -> Result<ClaimRefreshRe
         let token_src = claim::token_source(
             &acc.credentials,
             acc.config.as_ref(),
-            &zcrypto::default_secret(&paths.home),
+            &zcrypto::Crypto::new(&paths.home),
         );
         let plan_count = plans.len();
         // 结构化刷新摘要：版本 / token 来源 / 两通道状态码与条数 / 通道 / 耗时

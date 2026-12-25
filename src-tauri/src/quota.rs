@@ -412,13 +412,8 @@ pub struct QuotaOverview {
     pub plans: Vec<PlanSlot>,
 }
 
-fn safe_decrypt(value: Option<&str>, secret: &str) -> Option<String> {
-    let v = value?;
-    if zcrypto::is_encrypted(v) {
-        zcrypto::decrypt_with_secret(v, secret).ok()
-    } else {
-        Some(v.to_string())
-    }
+fn safe_decrypt(value: Option<&str>, ctx: &zcrypto::Crypto) -> Option<String> {
+    ctx.decrypt_opt(value?)
 }
 
 fn looks_like_token(v: &str) -> bool {
@@ -446,19 +441,19 @@ fn coding_plan_api_keys(config: Option<&Value>) -> Vec<String> {
     keys
 }
 
-fn coding_plan_keys_from_creds(creds: &Value, secret: &str) -> Vec<String> {
+fn coding_plan_keys_from_creds(creds: &Value, ctx: &zcrypto::Crypto) -> Vec<String> {
     let Some(map) = creds.as_object() else { return vec![] };
     let mut out: Vec<String> = vec![];
     for (k, v) in map {
         if !k.starts_with("account-provider:") || !k.ends_with(":api-key") { continue; }
         if !k.contains("coding-plan") { continue; }
-        let Some(p) = v.as_str().and_then(|v| safe_decrypt(Some(v), secret)) else { continue };
+        let Some(p) = v.as_str().and_then(|v| safe_decrypt(Some(v), ctx)) else { continue };
         if looks_like_token(&p) && !out.contains(&p) { out.push(p); }
     }
     out
 }
 
-pub fn candidate_tokens(creds: &Value, config: Option<&Value>, secret: &str, new_gen: bool) -> Vec<String> {
+pub fn candidate_tokens(creds: &Value, config: Option<&Value>, ctx: &zcrypto::Crypto, new_gen: bool) -> Vec<String> {
     let mut tokens: Vec<String> = vec![];
     let add = |plain: Option<String>, tokens: &mut Vec<String>| {
         if let Some(p) = plain {
@@ -467,7 +462,7 @@ pub fn candidate_tokens(creds: &Value, config: Option<&Value>, secret: &str, new
             }
         }
     };
-    let creds_keys = coding_plan_keys_from_creds(creds, secret);
+    let creds_keys = coding_plan_keys_from_creds(creds, ctx);
     if new_gen {
         for k in &creds_keys {
             add(Some(k.clone()), &mut tokens);
@@ -478,12 +473,12 @@ pub fn candidate_tokens(creds: &Value, config: Option<&Value>, secret: &str, new
     }
     let active = safe_decrypt(
         creds.get("oauth:active_provider").and_then(|v| v.as_str()),
-        secret,
+        ctx,
     )
     .unwrap_or_else(|| "zai".into());
     let map = creds.as_object();
     add(
-        map.and_then(|m| m.get("zcodejwttoken")).and_then(|v| v.as_str()).and_then(|v| safe_decrypt(Some(v), secret)),
+        map.and_then(|m| m.get("zcodejwttoken")).and_then(|v| v.as_str()).and_then(|v| safe_decrypt(Some(v), ctx)),
         &mut tokens,
     );
     for key in [
@@ -492,7 +487,7 @@ pub fn candidate_tokens(creds: &Value, config: Option<&Value>, secret: &str, new
         "oauth:zai:access_token".to_string(),
     ] {
         add(
-            map.and_then(|m| m.get(&key)).and_then(|v| v.as_str()).and_then(|v| safe_decrypt(Some(v), secret)),
+            map.and_then(|m| m.get(&key)).and_then(|v| v.as_str()).and_then(|v| safe_decrypt(Some(v), ctx)),
             &mut tokens,
         );
     }
@@ -675,11 +670,11 @@ pub(crate) fn is_no_plan_message(msg: &str) -> bool {
     msg.contains("不存在coding plan") || msg.contains("没有资格")
 }
 
-pub(crate) fn zai_billing_token(creds: &Value, config: Option<&Value>, secret: &str) -> Option<String> {
-    let jwt = safe_decrypt(creds.get("zcodejwttoken").and_then(|v| v.as_str()), secret);
+pub(crate) fn zai_billing_token(creds: &Value, config: Option<&Value>, ctx: &zcrypto::Crypto) -> Option<String> {
+    let jwt = safe_decrypt(creds.get("zcodejwttoken").and_then(|v| v.as_str()), ctx);
     let active = safe_decrypt(
         creds.get("oauth:active_provider").and_then(|v| v.as_str()),
-        secret,
+        ctx,
     );
     let use_jwt = if active.as_deref() != Some("bigmodel") {
         jwt.is_some()
@@ -720,15 +715,15 @@ pub(crate) fn classify_biz_err(code: i64) -> BizErrFamily {
     }
 }
 
-pub(crate) fn pick_channels(creds: &Value, config: Option<&Value>, secret: &str, new_gen: bool) -> Vec<Channel> {
+pub(crate) fn pick_channels(creds: &Value, config: Option<&Value>, ctx: &zcrypto::Crypto, new_gen: bool) -> Vec<Channel> {
     let mut chans: Vec<Channel> = vec![];
     if new_gen {
-        for k in coding_plan_keys_from_creds(creds, secret) {
+        for k in coding_plan_keys_from_creds(creds, ctx) {
             if !chans.contains(&Channel::Monitor(k.clone())) {
                 chans.push(Channel::Monitor(k));
             }
         }
-        if let Some(t) = zai_billing_token(creds, config, secret) {
+        if let Some(t) = zai_billing_token(creds, config, ctx) {
             if !chans.contains(&Channel::ZaiBilling(t.clone())) {
                 chans.push(Channel::ZaiBilling(t));
             }
@@ -749,11 +744,11 @@ pub(crate) fn pick_channels(creds: &Value, config: Option<&Value>, secret: &str,
         if id.contains("start-plan") {
             let jwt = safe_decrypt(
                 creds.get("zcodejwttoken").and_then(|v| v.as_str()),
-                secret,
+                ctx,
             );
             let active = safe_decrypt(
                 creds.get("oauth:active_provider").and_then(|v| v.as_str()),
-                secret,
+                ctx,
             );
             let use_jwt = if id.starts_with("builtin:zai") {
                 jwt.is_some()
@@ -775,7 +770,7 @@ pub(crate) fn pick_channels(creds: &Value, config: Option<&Value>, secret: &str,
         }
     }
     if !new_gen {
-        for k in coding_plan_keys_from_creds(creds, secret) {
+        for k in coding_plan_keys_from_creds(creds, ctx) {
             if !chans.contains(&Channel::Monitor(k.clone())) {
                 chans.push(Channel::Monitor(k));
             }
@@ -929,15 +924,15 @@ fn query_channels(channels: &[Channel]) -> Result<QuotaOverview, String> {
 }
 
 pub fn quota_for_live(home: &Path, creds: &Value, config: Option<&Value>) -> Result<QuotaOverview, String> {
-    let secret = zcrypto::default_secret(home);
-    let new_gen = crate::store::new_gen_provider_config(home);
-    let channels = pick_channels(creds, config, &secret, new_gen);
+    let ctx = zcrypto::Crypto::new(home);
+    let new_gen = crate::store::new_gen_provider_config(&crate::store::resolve_data_root(home));
+    let channels = pick_channels(creds, config, &ctx, new_gen);
     if !channels.is_empty() {
         if let Ok(ov) = query_channels(&channels) {
             return Ok(ov);
         }
     }
-    let tokens = candidate_tokens(creds, config, &secret, new_gen);
+    let tokens = candidate_tokens(creds, config, &ctx, new_gen);
     query_quota(&tokens)
 }
 

@@ -171,41 +171,37 @@ pub fn failure_payload(
     })
 }
 
-fn claim_token(creds: &Value, config: Option<&Value>, secret: &str) -> Result<String, String> {
+fn claim_token(creds: &Value, config: Option<&Value>, ctx: &zcrypto::Crypto) -> Result<String, String> {
     let jwt = creds
         .get("zcodejwttoken")
         .and_then(|v| v.as_str())
-        .and_then(|v| decrypt_credential(v, secret));
+        .and_then(|v| ctx.decrypt_opt(v));
     if let Some(t) = jwt.filter(|t| t.trim().len() > 20) {
         return Ok(t);
     }
-    if let Some(t) = quota::zai_billing_token(creds, config, secret) {
+    if let Some(t) = quota::zai_billing_token(creds, config, ctx) {
         return Ok(t);
     }
     Err(crate::i18n::tr("err.claim.no_jwt"))
 }
 
 /// 诊断用：当前账号实际会用哪种 token 调上游（**只返回枚举，不泄露 token**）。
-pub(crate) fn token_source(creds: &Value, config: Option<&Value>, secret: &str) -> &'static str {
+pub(crate) fn token_source(creds: &Value, config: Option<&Value>, ctx: &zcrypto::Crypto) -> &'static str {
     let jwt = creds
         .get("zcodejwttoken")
         .and_then(|v| v.as_str())
-        .and_then(|v| decrypt_credential(v, secret));
+        .and_then(|v| decrypt_credential(v, ctx));
     if jwt.filter(|t| t.trim().len() > 20).is_some() {
         return "zcodejwt";
     }
-    if quota::zai_billing_token(creds, config, secret).is_some() {
+    if quota::zai_billing_token(creds, config, ctx).is_some() {
         return "oauth";
     }
     "none"
 }
 
-fn decrypt_credential(v: &str, secret: &str) -> Option<String> {
-    if zcrypto::is_encrypted(v) {
-        zcrypto::decrypt_with_secret(v, secret).ok()
-    } else {
-        Some(v.to_string())
-    }
+fn decrypt_credential(v: &str, ctx: &zcrypto::Crypto) -> Option<String> {
+    ctx.decrypt_opt(v)
 }
 
 pub const EVENT_REPORT_URL: &str = "https://zcode.z.ai/api/v1/event/report";
@@ -214,18 +210,18 @@ const SCREEN_RESOLUTION: &str = "2560x1440";
 const ACTIVATION_TIMEOUT_SECS: u64 = 10;
 
 pub(crate) fn telemetry_user_id(home: &Path, creds: &Value) -> Option<String> {
-    let secret = zcrypto::default_secret(home);
+    let ctx = zcrypto::Crypto::new(home);
     let provider = creds
         .get("oauth:active_provider")
         .and_then(|v| v.as_str())
-        .and_then(|v| decrypt_credential(v, &secret))
+        .and_then(|v| decrypt_credential(v, &ctx))
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "zai".to_string());
     let raw = creds
         .get(format!("oauth:{provider}:user_info"))?
         .as_str()?;
-    let plain = decrypt_credential(raw, &secret)?;
+    let plain = decrypt_credential(raw, &ctx)?;
     let info: Value = serde_json::from_str(&plain).ok()?;
     let pick = |k: &str| {
         info.get(k)
@@ -314,8 +310,8 @@ pub fn preview_plans_meta(
     config: Option<&Value>,
     device_mid: Option<String>,
 ) -> Result<(Vec<ClaimPlan>, HttpMeta), String> {
-    let secret = zcrypto::default_secret(home);
-    let token = claim_token(creds, config, &secret)?;
+    let ctx = zcrypto::Crypto::new(home);
+    let token = claim_token(creds, config, &ctx)?;
     let url = format!(
         "{}?app_version={}&platform={}",
         billing_preview_url(),
@@ -375,7 +371,7 @@ fn fetch_raw_json(url: &str, token: &str, mid: Option<String>, prefix: &str) -> 
 }
 
 fn raw_token(home: &Path, creds: &Value, config: Option<&Value>) -> Result<String, String> {
-    claim_token(creds, config, &zcrypto::default_secret(home))
+    claim_token(creds, config, &zcrypto::Crypto::new(home))
 }
 
 /// 原始 `billing/preview` 响应。
@@ -469,8 +465,8 @@ fn marketing_touch_result(
         flowlog::log("claim", "marketing-fail", detail);
         (Err(detail.to_string()), m.clone())
     };
-    let secret = zcrypto::default_secret(home);
-    let token = match claim_token(creds, config, &secret) {
+    let ctx = zcrypto::Crypto::new(home);
+    let token = match claim_token(creds, config, &ctx) {
         Ok(t) => t,
         Err(e) => return fail(&meta, &e),
     };
@@ -763,8 +759,8 @@ pub fn fetch_active_plans(
     config: Option<&Value>,
     device_mid: Option<String>,
 ) -> Result<Vec<ActivePlan>, String> {
-    let secret = zcrypto::default_secret(home);
-    let token = claim_token(creds, config, &secret)?;
+    let ctx = zcrypto::Crypto::new(home);
+    let token = claim_token(creds, config, &ctx)?;
     let url = format!(
         "{}?app_version={}&platform={}",
         billing_current_url(),
@@ -909,8 +905,8 @@ pub fn submit_claim(
     if captcha_param.trim().is_empty() {
         return Err(crate::i18n::tr("err.claim.no_captcha").into());
     }
-    let secret = zcrypto::default_secret(home);
-    let token = claim_token(creds, config, &secret)?;
+    let ctx = zcrypto::Crypto::new(home);
+    let token = claim_token(creds, config, &ctx)?;
     let mut headers = quota::zai_billing_headers_with_mid(&token, device_mid);
     headers.push(("X-Aliyun-Captcha-Verify-Param".into(), captcha_param.trim().to_string()));
     if let Some(r) = captcha_region.filter(|r| !r.trim().is_empty()) {

@@ -24,11 +24,11 @@ type ProbeFetch<'a> = dyn Fn(&str, &str) -> Result<Value, ProbeErr> + 'a;
 pub(crate) fn switch_probe(
     creds: &Value,
     config: Option<&Value>,
-    secret: &str,
+    ctx: &crate::zcrypto::Crypto,
     mid: Option<String>,
     new_gen: bool,
 ) -> Option<ProbeOutcome> {
-    let channels = quota::pick_channels(creds, config, secret, new_gen);
+    let channels = quota::pick_channels(creds, config, ctx, new_gen);
     classify_via(&channels, &|url, token| real_fetch(url, token, mid.as_deref()))
 }
 

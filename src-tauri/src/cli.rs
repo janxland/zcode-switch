@@ -190,7 +190,7 @@ pub fn run(args: &[String]) -> (String, i32) {
                         let token = crate::claim::token_source(
                             &acc.credentials,
                             acc.config.as_ref(),
-                            &crate::zcrypto::default_secret(&paths.home),
+                            &crate::zcrypto::Crypto::new(&paths.home),
                         );
                         crate::flowlog::log(
                             "claim",
@@ -239,7 +239,7 @@ pub fn run(args: &[String]) -> (String, i32) {
             let token_source = crate::claim::token_source(
                 &acc.credentials,
                 acc.config.as_ref(),
-                &crate::zcrypto::default_secret(&paths.home),
+                &crate::zcrypto::Crypto::new(&paths.home),
             );
             let masked_mid = if mid.len() > 8 { format!("{}…", &mid[..8]) } else { mid.clone() };
             let mut out = serde_json::Map::new();

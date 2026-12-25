@@ -893,11 +893,7 @@ fn auto_preserve(paths: &Paths, accounts: &[Account], target_hash: &str) -> Resu
 
 fn cred_plain(creds: &Value, key: &str, home: &std::path::Path) -> Option<String> {
     let v = creds.get(key)?.as_str()?;
-    if zcrypto::is_encrypted(v) {
-        zcrypto::decrypt_with_secret(v, &zcrypto::default_secret(home)).ok()
-    } else {
-        Some(v.to_string())
-    }
+    zcrypto::Crypto::new(home).decrypt_opt(v)
 }
 
 pub(crate) const JWT_CLOCK_SKEW_MS: i64 = 30_000;
@@ -1043,10 +1039,11 @@ fn run_switch_probe(paths: &Paths, target: &Account, mid: Option<String>) -> Opt
         return None;
     }
     let cfg = probe_config_base(paths, target);
+    let ctx = zcrypto::Crypto::new(&paths.home);
     crate::probe::switch_probe(
         &target.credentials,
         cfg.as_ref(),
-        &zcrypto::default_secret(&paths.home),
+        &ctx,
         mid,
         new_gen_provider_config(&paths.data_root),
     )
@@ -1122,7 +1119,9 @@ pub fn switch_to(paths: &Paths, id: &str, force: bool, restart: bool, hot: bool)
             killed: false,
             launched: false,
             hot: true,
-            config_stale: target.config.is_none() && paths.live_config().exists(),
+            config_stale: !new_gen_provider_config(&paths.data_root)
+                && target.config.is_none()
+                && paths.live_config().exists(),
             probe,
         });
     }
@@ -1188,7 +1187,7 @@ pub fn switch_to(paths: &Paths, id: &str, force: bool, restart: bool, hot: bool)
         killed,
         launched,
         hot: false,
-        config_stale: target.config.is_none() && paths.live_config().exists(),
+        config_stale: !new_gen && target.config.is_none() && paths.live_config().exists(),
         probe,
     })
 }
@@ -1734,6 +1733,7 @@ pub fn get_state(paths: &Paths) -> Result<AppState, String> {
         .map(|v| zcrypto::account_identity(v, &paths.home));
     let (zcode_path, zcode_path_ok) = effective_zcode_path(paths);
     let settings = load_settings(paths);
+    let new_gen = new_gen_provider_config(&paths.data_root);
     let summaries = accounts
         .iter()
         .map(|a| AccountSummary {
@@ -1742,7 +1742,7 @@ pub fn get_state(paths: &Paths) -> Result<AppState, String> {
             created_at: a.created_at.clone(),
             updated_at: a.updated_at.clone(),
             is_active: live_hash.as_deref() == Some(a.hash.as_str()),
-            has_config: a.config.is_some(),
+            has_config: a.config.is_some() || new_gen,
             has_user_info: crate::claim::telemetry_user_id(&paths.home, &a.credentials).is_some(),
             jwt_expired: account_jwt_expired(&a.credentials, &paths.home),
             identity: zcrypto::account_identity(&a.credentials, &paths.home),

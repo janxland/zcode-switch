@@ -4,6 +4,14 @@
 
 Tauri 2 桌面工具：在多个 ZCode 账号之间一键切换，自动显示额度。只换登录身份——项目、会话、设置全部共用不动。
 
+## 本 Fork 的合并来源
+
+以星标最多的 [`pjpv/zcode-switch`](https://github.com/pjpv/zcode-switch)（MIT）为上游底座，集三家之所长：
+
+- **上游底座**：`pjpv/zcode-switch` — 核心账号库、冷/热切换、CLI、加密 `.zsb` 导入导出。
+- **解密核心**：[`ekishion/zcode-switch`](https://github.com/ekishion/zcode-switch) v1.7.3 — `zcrypto::Crypto` 支持 ZCode 3.18+/4.x 的 `enc:v2:os` 系统凭据库与密钥文件解密，修复新代际账号额度判定与无 config 快照误报，并贯穿额度/领取/切换探测。
+- **设计与活动增强**：[`wjsqqj/zcode-switch`](https://github.com/wjsqqj/zcode-switch) v1.7.8-Z.EMAIL — 同步 ZCode 4.2.1 活动协议、z.ai 国际站登录修复、macOS 原生 Liquid Glass 界面、活动中心与风控退避、重复账号原地更新凭证、活动诊断日志与一键导出、Windows 托盘残影修复及五端发布 CI。
+
 ![screenshot](docs/screenshot.png)
 
 ## 功能
