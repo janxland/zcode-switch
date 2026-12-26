@@ -435,13 +435,27 @@ pub fn zcode_running() -> bool {
     if in_sandbox() {
         return false;
     }
-    ["zcode", "ZCode"].iter().any(|name| {
+    // 5s 轮询高频调用：结果缓存 1s，避免每次 fork 两个 pgrep
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, val)) = *guard {
+            if at.elapsed() < std::time::Duration::from_secs(1) {
+                return val;
+            }
+        }
+    }
+    let running = ["zcode", "ZCode"].iter().any(|name| {
         no_window("pgrep")
             .args(["-x", name])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
-    })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), running));
+    }
+    running
 }
 
 /// 非 Windows 的优雅退出等待上限：SIGTERM 后给 ZCode 走正常退出链路（销毁托盘图标）的时间。
@@ -934,11 +948,17 @@ fn cred_plain(creds: &Value, key: &str, home: &std::path::Path) -> Option<String
 
 pub(crate) const JWT_CLOCK_SKEW_MS: i64 = 30_000;
 
-pub(crate) fn account_jwt_expired(creds: &Value, home: &Path) -> bool {
-    let Some(jwt) = cred_plain(creds, "zcodejwttoken", home) else { return false };
+pub(crate) fn account_jwt_expired_with(creds: &Value, ctx: &zcrypto::Crypto) -> bool {
+    let Some(jwt) = creds.get("zcodejwttoken").and_then(|v| v.as_str()).and_then(|v| ctx.decrypt_opt(v)) else {
+        return false;
+    };
     let Some(exp) = zcrypto::jwt_exp_ms(&jwt) else { return false };
-    let now_ms = Local::now().timestamp_millis();
-    exp <= now_ms + JWT_CLOCK_SKEW_MS
+    exp <= Local::now().timestamp_millis() + JWT_CLOCK_SKEW_MS
+}
+
+#[allow(dead_code)]
+pub(crate) fn account_jwt_expired(creds: &Value, home: &Path) -> bool {
+    account_jwt_expired_with(creds, &zcrypto::Crypto::new(home))
 }
 
 fn sync_live_back_to_source(paths: &Paths, accounts: &[Account]) -> Result<(), String> {
@@ -1755,6 +1775,21 @@ pub fn import_values(paths: &Paths, files: &[(String, Value)]) -> Result<ImportR
     Ok(report)
 }
 
+#[derive(Clone)]
+struct SummaryMeta {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    has_user_info: bool,
+    jwt_expired: bool,
+    identity: zcrypto::Identity,
+}
+
+fn account_summary_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, SummaryMeta>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, SummaryMeta>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub fn get_state(paths: &Paths) -> Result<AppState, String> {
     let accounts = list_accounts(paths)?;
     let live = read_live(paths)?;
@@ -1763,25 +1798,51 @@ pub fn get_state(paths: &Paths) -> Result<AppState, String> {
     let active_account_id = live_hash
         .as_ref()
         .and_then(|h| accounts.iter().find(|a| &a.hash == h).map(|a| a.id.clone()));
+    let ctx = zcrypto::Crypto::new(&paths.home);
     let live_identity = live
         .as_ref()
         .filter(|_| live_logged_in)
-        .map(|v| zcrypto::account_identity(v, &paths.home));
+        .map(|v| ctx.identity(v));
     let (zcode_path, zcode_path_ok) = effective_zcode_path(paths);
     let settings = load_settings(paths);
     let new_gen = new_gen_provider_config(&paths.data_root);
+    let accounts_dir = paths.accounts_dir();
     let summaries = accounts
         .iter()
-        .map(|a| AccountSummary {
-            id: a.id.clone(),
-            name: a.name.clone(),
-            created_at: a.created_at.clone(),
-            updated_at: a.updated_at.clone(),
-            is_active: live_hash.as_deref() == Some(a.hash.as_str()),
-            has_config: a.config.is_some() || new_gen,
-            has_user_info: crate::claim::telemetry_user_id(&paths.home, &a.credentials).is_some(),
-            jwt_expired: account_jwt_expired(&a.credentials, &paths.home),
-            identity: zcrypto::account_identity(&a.credentials, &paths.home),
+        .map(|a| {
+            let file = accounts_dir.join(format!("{}.json", a.id));
+            let meta = fs::metadata(&file).ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let cached = {
+                let cache = account_summary_cache().lock().ok();
+                cache.and_then(|m| m.get(&file).filter(|e| e.mtime == mtime && e.len == len).cloned())
+            };
+            let entry = cached.unwrap_or_else(|| {
+                let (identity, has_user_info) = ctx.probe(&a.credentials);
+                let entry = SummaryMeta {
+                    mtime,
+                    len,
+                    has_user_info,
+                    jwt_expired: account_jwt_expired_with(&a.credentials, &ctx),
+                    identity,
+                };
+                if let Ok(mut m) = account_summary_cache().lock() {
+                    m.insert(file.clone(), entry.clone());
+                }
+                entry
+            });
+            AccountSummary {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                created_at: a.created_at.clone(),
+                updated_at: a.updated_at.clone(),
+                is_active: live_hash.as_deref() == Some(a.hash.as_str()),
+                has_config: a.config.is_some() || new_gen,
+                has_user_info: entry.has_user_info,
+                jwt_expired: entry.jwt_expired,
+                identity: entry.identity,
+            }
         })
         .collect();
     Ok(AppState {

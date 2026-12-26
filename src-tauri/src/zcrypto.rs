@@ -5,6 +5,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -273,6 +274,8 @@ fn decrypt_v2(
 pub struct Crypto {
     home: PathBuf,
     secret: OnceLock<String>,
+    /// 同一上下文内同一密文只解密一次（get_state 会对同一字段调用多次）。
+    memo: RefCell<HashMap<String, Result<String, String>>>,
 }
 
 impl Crypto {
@@ -280,6 +283,7 @@ impl Crypto {
         Self {
             home: home.to_path_buf(),
             secret: OnceLock::new(),
+            memo: RefCell::new(HashMap::new()),
         }
     }
 
@@ -288,16 +292,23 @@ impl Crypto {
     }
 
     pub fn decrypt(&self, value: &str) -> Result<String, String> {
-        if value.starts_with(PREFIX) {
-            return decrypt_with_secret(value, self.secret());
+        if !value.starts_with("enc:") {
+            return Ok(value.to_string());
         }
-        if let Some(rest) = value.strip_prefix(V2_PREFIX) {
-            return decrypt_v2(rest, || derive_key(self.secret()), &|fp| os_key(&self.home, fp));
+        if let Some(hit) = self.memo.borrow().get(value) {
+            return hit.clone();
         }
-        if value.starts_with("enc:") {
-            return Err("不支持的凭据加密格式".into());
+        let out = if value.starts_with(PREFIX) {
+            decrypt_with_secret(value, self.secret())
+        } else if let Some(rest) = value.strip_prefix(V2_PREFIX) {
+            decrypt_v2(rest, || derive_key(self.secret()), &|fp| os_key(&self.home, fp))
+        } else {
+            Err("不支持的凭据加密格式".into())
+        };
+        if out.is_ok() {
+            self.memo.borrow_mut().insert(value.to_string(), out.clone());
         }
-        Ok(value.to_string())
+        out
     }
 
     pub fn decrypt_opt(&self, value: &str) -> Option<String> {
@@ -306,6 +317,39 @@ impl Crypto {
 
     pub fn identity(&self, creds: &Value) -> Identity {
         identity_with(creds, self)
+    }
+
+    /// 一次解密同时产出身份与 has_user_info（与旧 telemetry_user_id 判定一致），避免重复解密。
+    pub fn probe(&self, creds: &Value) -> (Identity, bool) {
+        let id = identity_with(creds, self);
+        let map = match creds.as_object() {
+            Some(m) => m,
+            None => return (id, false),
+        };
+        let provider = map
+            .get("oauth:active_provider")
+            .and_then(|v| v.as_str())
+            .and_then(|v| self.decrypt_opt(v))
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "zai".to_string());
+        let raw = match map.get(format!("oauth:{provider}:user_info").as_str()).and_then(|v| v.as_str()) {
+            Some(v) => v,
+            None => return (id, false),
+        };
+        let plain = match self.decrypt_opt(raw) {
+            Some(v) => v,
+            None => return (id, false),
+        };
+        let has = serde_json::from_str::<Value>(&plain).is_ok_and(|info| {
+            ["id", "user_id"].iter().any(|k| {
+                info.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            })
+        });
+        (id, has)
     }
 }
 

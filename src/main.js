@@ -2,10 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { esc, toast, openPwModal, openConfirmModal, openProviderModal, openActivityModal, updateActivityModal, activityToast, installDelegation, dismissSplash } from "./ui.js";
+import { esc, toast, openPwModal, openConfirmModal, openProviderModal, openActivityModal, updateActivityModal, activityToast, installDelegation, dismissSplash, isDraggingRow } from "./ui.js";
 import { ic } from "./icons.js";
 import { init, t, has, lang, localeTag, stripErr } from "./i18n.js";
-import { IS_MAC, initGlass } from "./glass.js";
+import { IS_MAC, initGlass, refreshGlassTargets } from "./glass.js";
 import { fmtDateTime, resolveEffective, rangeOf } from "./claim-time.js";
 
 const $app = document.getElementById("app");
@@ -306,14 +306,14 @@ async function loadAcctQuota(id, force = false) {
   const cur = acctQuota[id] || {};
   if (cur.busy) return;
   acctQuota[id] = { busy: true };
-  if (!uiLocked()) render();
+  patchAccountRow(id);
   try {
     const data = await invokeWithTimeout("get_account_quota", { id, force });
     acctQuota[id] = { data, err: null, busy: false };
   } catch (e) {
     acctQuota[id] = { data: null, err: stripErr(e), busy: false };
   }
-  if (!uiLocked()) render();
+  patchAccountRow(id);
 }
 
 async function loadClaimPreview(id) {
@@ -1676,7 +1676,80 @@ function restoreScroll(cap) {
   }
 }
 
+function accountRowHtml(a) {
+  const isActive = a.is_active;
+  if (renaming === a.id) {
+    return `
+    <div class="row${isActive ? " active" : ""}" data-id="${a.id}">
+      <span class="notch" style="background:${notchColor(a.id)}"></span>
+      <div class="row-main">
+        <input class="rename-input" value="${esc(a.name)}" maxlength="40"
+          keydown="onRenameKey(event,'${a.id}')" blur="actions.deferCancelRename('${a.id}')">
+        <div class="row-meta">${t("btn.renameMeta")}</div>
+      </div>
+      <div class="row-actions">
+        <button class="btn-ghost" style="padding:4px 10px" click="actions.doRename('${a.id}')">${t("common.save")}</button>
+        <button class="btn-ghost" style="padding:4px 10px" click="actions.cancelRename()">${t("common.cancel")}</button>
+      </div>
+    </div>`;
+  }
+  const ident = [a.identity?.username, a.identity?.email].filter(Boolean).join(" · ");
+  const q = acctQuota[a.id];
+  let meta = "";
+  if (!a.has_config) meta += `<span class="no-cfg">${t("q.noCfg")}</span>`;
+  const exp = expireInfo(q?.data?.plan_expire);
+  if (exp) {
+    meta += `<span class="${exp.warn ? "warn-line" : ""}">${esc(t("q.validUntil", { date: exp.text }))}</span>`;
+  }
+  if (ident) meta += `${meta ? " · " : ""}${esc(ident)}`;
+  const rowCd = cooldownLeft(acctRefreshCooldown[a.id]);
+  const rowOff = acctRefreshBusy[a.id] || claimAllRunning || refreshClaim.running || claimActive || autoClaimRunning || rowCd > 0;
+  const rowTitle = rowCd > 0 && !acctRefreshBusy[a.id]
+    ? t("m.refreshCooldownSec", { n: rowCd })
+    : t("btn.acctRefreshTitle");
+  return `
+  <div class="row${isActive ? " active" : ""}" data-id="${a.id}" draggable="true">
+    <div class="row-top">
+      <span class="notch" style="background:${notchColor(a.id)}"></span>
+      <span class="drag-handle" title="${esc(t("m.dragSort"))}" aria-label="${esc(t("m.dragSort"))}">${ic("grip", 14)}</span>
+      <div class="row-main">
+        <div class="row-name">${esc(a.name)}${tierBadgeFor(a.id)}${isActive ? `<span class="tag-use">${t("btn.inUse")}</span>` : ""}${a.has_user_info === false ? `<span class="tag-relogin" title="${esc(t("btn.reloginTitle"))}">${t("btn.relogin")}</span>` : ""}${a.jwt_expired ? `<span class="tag-relogin" title="${esc(t("btn.jwtExpiredTitle"))}">${t("btn.jwtExpired")}</span>` : ""}</div>
+        <div class="row-meta">${meta}</div>
+      </div>
+      <div class="row-actions">
+        <button class="icon-btn${rowOff ? " is-off" : ""}" title="${esc(rowTitle)}" aria-label="${esc(rowTitle)}"
+          click="actions.acctRefreshClaim('${a.id}')">${ic("refresh", 16)}${rowCd > 0 && !acctRefreshBusy[a.id] ? `<span class="ic-badge" data-cd-id="${a.id}">${rowCd}</span>` : ""}</button>
+        <button class="icon-btn" title="${t("btn.quota")}" aria-label="${t("btn.quota")}" click="actions.acctQuota('${a.id}')">${ic("gauge", 16)}</button>
+        <button class="icon-btn" title="${t("btn.rename")}" aria-label="${t("btn.rename")}" click="actions.rename('${a.id}')">${ic("pen", 16)}</button>
+        <button class="icon-btn" title="${t("btn.export")}" aria-label="${t("btn.export")}" click="actions.exportOne('${a.id}')">${ic("export", 16)}</button>
+        <button class="icon-btn danger" title="${t("btn.delete")}" aria-label="${t("btn.delete")}" click="actions.delete('${a.id}')">${ic("x", 16)}</button>
+        <button class="btn-switch has-ic" click="actions.askSwitch('${a.id}')" ${isActive ? "disabled" : ""}>
+          ${isActive ? t("btn.current") : ic("swap", 14) + " " + t("btn.switch")}
+        </button>
+      </div>
+    </div>
+    ${acctQuotaSlot(a.id)}
+  </div>`;
+}
+
+/// 仅替换受影响的账号行（额度/活动刷新时避免整页重建导致滚动跳动和交互卡顿）
+function patchAccountRow(id) {
+  if (isDraggingRow()) { pendingRender = true; return; }
+  if (renaming === id) return;
+  const a = state?.accounts.find((x) => x.id === id);
+  const el = $app.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+  if (!a || !el) return;
+  el.outerHTML = accountRowHtml(a);
+  refreshGlassTargets();
+}
+
+let pendingRender = false;
+let lastHtml = "";
+
 function render() {
+  // 拖拽会话中重建 DOM 会中断 WebKit 拖放（拖动源节点被移除），延后到 dragend 再刷新
+  if (isDraggingRow()) { pendingRender = true; return; }
+  pendingRender = false;
   try {
     renderInner();
     clearRenderError();
@@ -1684,6 +1757,16 @@ function render() {
     // 渲染异常绝不允许冻结整页：保留错误条 + 落盘，后续 ticker 重试
     showRenderError(e);
   }
+}
+window.__zswFlushRender = () => { if (pendingRender) render(); };
+
+function applyHtml(html, scrollCap) {
+  // 内容未变不碰 DOM：避免无意义的重排、滚动恢复与原生玻璃同步
+  if (html === lastHtml) return;
+  lastHtml = html;
+  $app.innerHTML = html;
+  restoreScroll(scrollCap);
+  refreshGlassTargets();
 }
 
 function renderInner() {
@@ -1716,60 +1799,7 @@ function renderInner() {
       ? unsaved ? t("m.status.unsaved") : t("m.status.safe")
       : t("m.status.loggedOut");
 
-  const rows = s.accounts.map((a) => {
-    const isActive = a.is_active;
-    if (renaming === a.id) {      return `
-      <div class="row${isActive ? " active" : ""}" data-id="${a.id}">
-        <span class="notch" style="background:${notchColor(a.id)}"></span>
-        <div class="row-main">
-          <input class="rename-input" value="${esc(a.name)}" maxlength="40"
-            keydown="onRenameKey(event,'${a.id}')" blur="actions.deferCancelRename('${a.id}')">
-          <div class="row-meta">${t("btn.renameMeta")}</div>
-        </div>
-        <div class="row-actions">
-          <button class="btn-ghost" style="padding:4px 10px" click="actions.doRename('${a.id}')">${t("common.save")}</button>
-          <button class="btn-ghost" style="padding:4px 10px" click="actions.cancelRename()">${t("common.cancel")}</button>
-        </div>
-      </div>`;
-    }
-    const ident = [a.identity?.username, a.identity?.email].filter(Boolean).join(" · ");
-    const q = acctQuota[a.id];
-    let meta = "";
-    if (!a.has_config) meta += `<span class="no-cfg">${t("q.noCfg")}</span>`;
-    const exp = expireInfo(q?.data?.plan_expire);
-    if (exp) {
-        meta += `<span class="${exp.warn ? "warn-line" : ""}">${esc(t("q.validUntil", { date: exp.text }))}</span>`;
-    }
-    if (ident) meta += `${meta ? " · " : ""}${esc(ident)}`;
-    const rowCd = cooldownLeft(acctRefreshCooldown[a.id]);
-    const rowOff = acctRefreshBusy[a.id] || claimAllRunning || refreshClaim.running || claimActive || autoClaimRunning || rowCd > 0;
-    const rowTitle = rowCd > 0 && !acctRefreshBusy[a.id]
-      ? t("m.refreshCooldownSec", { n: rowCd })
-      : t("btn.acctRefreshTitle");
-    return `
-    <div class="row${isActive ? " active" : ""}" data-id="${a.id}" draggable="true">
-      <div class="row-top">
-        <span class="notch" style="background:${notchColor(a.id)}"></span>
-        <span class="drag-handle" title="${esc(t("m.dragSort"))}" aria-label="${esc(t("m.dragSort"))}">${ic("grip", 14)}</span>
-        <div class="row-main">
-          <div class="row-name">${esc(a.name)}${tierBadgeFor(a.id)}${isActive ? `<span class="tag-use">${t("btn.inUse")}</span>` : ""}${a.has_user_info === false ? `<span class="tag-relogin" title="${esc(t("btn.reloginTitle"))}">${t("btn.relogin")}</span>` : ""}${a.jwt_expired ? `<span class="tag-relogin" title="${esc(t("btn.jwtExpiredTitle"))}">${t("btn.jwtExpired")}</span>` : ""}</div>
-          <div class="row-meta">${meta}</div>
-        </div>
-        <div class="row-actions">
-          <button class="icon-btn${rowOff ? " is-off" : ""}" title="${esc(rowTitle)}" aria-label="${esc(rowTitle)}"
-            click="actions.acctRefreshClaim('${a.id}')">${ic("refresh", 16)}${rowCd > 0 && !acctRefreshBusy[a.id] ? `<span class="ic-badge" data-cd-id="${a.id}">${rowCd}</span>` : ""}</button>
-          <button class="icon-btn" title="${t("btn.quota")}" aria-label="${t("btn.quota")}" click="actions.acctQuota('${a.id}')">${ic("gauge", 16)}</button>
-          <button class="icon-btn" title="${t("btn.rename")}" aria-label="${t("btn.rename")}" click="actions.rename('${a.id}')">${ic("pen", 16)}</button>
-          <button class="icon-btn" title="${t("btn.export")}" aria-label="${t("btn.export")}" click="actions.exportOne('${a.id}')">${ic("export", 16)}</button>
-          <button class="icon-btn danger" title="${t("btn.delete")}" aria-label="${t("btn.delete")}" click="actions.delete('${a.id}')">${ic("x", 16)}</button>
-          <button class="btn-switch has-ic" click="actions.askSwitch('${a.id}')" ${isActive ? "disabled" : ""}>
-            ${isActive ? t("btn.current") : ic("swap", 14) + " " + t("btn.switch")}
-          </button>
-        </div>
-      </div>
-      ${acctQuotaSlot(a.id)}
-    </div>`;
-  }).join("");
+  const rows = s.accounts.map(accountRowHtml).join("");
 
   const liveIdent = [s.live_identity?.username, s.live_identity?.email].filter(Boolean).join(" · ");
   const currentHtml = !s.live_logged_in
@@ -1825,9 +1855,10 @@ function renderInner() {
     ? `<button class="btn-ghost has-ic" click="actions.askKill()" title="${t("btn.killZcode")}">${ic("power", 16)} ${t("btn.killZcode")}</button>`
     : `<button class="btn-ghost has-ic" click="actions.launch()" ${s.zcode_path_ok ? "" : "disabled"}>${ic("play", 14)} ${t("btn.launchZcode")}</button>`;
 
+  let html;
   if (IS_MAC) {
     // macOS：侧栏是取样桌面的原生玻璃（底色层镂空），工具栏胶囊取样窗口底色；二者上方各层都不绘制底色
-    $app.innerHTML = `
+    html = `
     <aside class="sidebar" data-glass="sidebar" data-glass-source="desktop">
       <div class="sb-head" data-tauri-drag-region="deep">
         <div class="sb-brand"><div class="wordmark">Z<span class="tick">·</span>SWITCH</div>${verHtml}</div>
@@ -1857,11 +1888,8 @@ function renderInner() {
       <main class="list">${listHtml}</main>
     </section>
   `;
-    restoreScroll(scrollCap);
-    return;
-  }
-
-  $app.innerHTML = `
+  } else {
+    html = `
     <header class="topbar">
       <div class="wordmark">Z·SWITCH${appVer ? ` ${verHtml}` : ""}</div>
       ${statusHtml}
@@ -1886,7 +1914,8 @@ function renderInner() {
 
     <main class="list">${listHtml}</main>
   `;
-  restoreScroll(scrollCap);
+  }
+  applyHtml(html, scrollCap);
 }
 
 window.actions = actions;
@@ -2020,7 +2049,14 @@ async function sweepTick() {
     enrollAccounts();
     sweepTick();
     setInterval(() => {
-      invoke("get_state").then((s) => { state = s; if (s?.language) init(s.language); enrollAccounts(); if (!uiLocked()) render(); }).catch(() => {});
+      invoke("get_state").then((s) => {
+        // 状态未变化不触发任何渲染：避免每 5 秒整页重建（卡顿/拖拽中断/输入框失焦的根因）
+        const changed = JSON.stringify(s) !== JSON.stringify(state);
+        state = s;
+        if (s?.language) init(s.language);
+        enrollAccounts();
+        if (changed && !uiLocked()) render();
+      }).catch(() => {});
     }, 5000);
     setInterval(sweepTick, TICK_MS);
     setTimeout(autoClaimTick, AUTO_CLAIM_FIRST_DELAY_MS);

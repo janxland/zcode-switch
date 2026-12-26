@@ -51,20 +51,21 @@ export function syncGlass() {
   setTimeout(flush, 0);
 }
 
+/// 壳层重建后重新绑定玻璃采样元素（不再监听整棵 DOM，避免每次列表更新触发原生同步）
+export function refreshGlassTargets() {
+  if (!IS_MAC || !ro) return;
+  ro.disconnect();
+  for (const el of document.querySelectorAll("[data-glass]")) ro.observe(el);
+  syncGlass();
+}
+
 export function initGlass() {
   if (!IS_MAC) return;
   ro = new ResizeObserver(syncGlass);
-  // render() 整体替换 innerHTML：每次换新节点后重新观察，旧节点随 disconnect 释放
-  const observe = () => {
-    ro.disconnect();
-    for (const el of document.querySelectorAll("[data-glass]")) ro.observe(el);
-    syncGlass();
-  };
-  new MutationObserver(observe).observe(document.body, { childList: true, subtree: true });
   addEventListener("resize", syncGlass);
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     last = "";
     syncGlass();
   });
-  observe();
+  refreshGlassTargets();
 }

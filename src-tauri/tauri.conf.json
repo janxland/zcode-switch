@@ -20,8 +20,9 @@
         "minHeight": 640,
         "resizable": true,
         "center": true,
-        "theme": "Dark",
-        "backgroundColor": "#0a0a0c",
+      "theme": "Dark",
+      "backgroundColor": "#0a0a0c",
+      "dragDropEnabled": false,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server"
       }
     ],

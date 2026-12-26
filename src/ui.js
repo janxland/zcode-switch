@@ -63,6 +63,11 @@ function runAttr(expr, event) {
 let dragId = null;
 let dropTargetId = null;
 
+/// 拖拽进行中：调用方应暂缓整页重建（innerHTML 替换会中断 WebKit 拖拽会话）
+export function isDraggingRow() {
+  return dragId !== null;
+}
+
 function clearDragMarks() {
   dragId = null;
   dropTargetId = null;
@@ -76,6 +81,7 @@ function commitDrag() {
   const to = dropTargetId;
   clearDragMarks();
   if (from && to && from !== to) window.actions?.reorderAccounts(from, to);
+  setTimeout(() => window.__zswFlushRender?.(), 0);
 }
 
 export function installDelegation() {
