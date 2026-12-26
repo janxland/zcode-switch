@@ -454,10 +454,9 @@ const actions = {
     if (busy || uiLocked() || fromId === toId || !state) return;
     const ids = state.accounts.map((a) => a.id);
     const from = ids.indexOf(fromId);
-    const to = ids.indexOf(toId);
-    if (from < 0 || to < 0) return;
+    if (from < 0 || !ids.includes(toId)) return;
     ids.splice(from, 1);
-    ids.splice(to, 0, fromId);
+    ids.splice(ids.indexOf(toId), 0, fromId);
     await guard(async () => {
       await invoke("reorder_accounts", { ids });
       await refresh();

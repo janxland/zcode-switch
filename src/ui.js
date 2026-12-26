@@ -61,12 +61,21 @@ function runAttr(expr, event) {
 
 // 账号行拖拽排序：单一委派入口，不绑定逐行监听器
 let dragId = null;
+let dropTargetId = null;
 
 function clearDragMarks() {
   dragId = null;
+  dropTargetId = null;
   document.querySelectorAll(".row.dragging, .row.drop-target").forEach((el) => {
     el.classList.remove("dragging", "drop-target");
   });
+}
+
+function commitDrag() {
+  const from = dragId;
+  const to = dropTargetId;
+  clearDragMarks();
+  if (from && to && from !== to) window.actions?.reorderAccounts(from, to);
 }
 
 export function installDelegation() {
@@ -91,30 +100,33 @@ export function installDelegation() {
     const row = e.target.closest('.row[draggable="true"]');
     if (!row) return;
     dragId = row.dataset.id;
+    dropTargetId = null;
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", dragId || "");
     row.classList.add("dragging");
   });
-  document.addEventListener("dragover", (e) => {
+  // WebKit/WKWebView 要求 dragenter 与 dragover 同时 preventDefault，否则不会触发 drop
+  const allowDrop = (e) => {
     if (!dragId) return;
     const row = e.target.closest('.row[draggable="true"]');
     if (!row || row.dataset.id === dragId) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
+    dropTargetId = row.dataset.id;
     document.querySelectorAll(".row.drop-target").forEach((el) => el.classList.remove("drop-target"));
     row.classList.add("drop-target");
-  });
+  };
+  document.addEventListener("dragenter", allowDrop);
+  document.addEventListener("dragover", allowDrop);
   document.addEventListener("drop", (e) => {
     if (!dragId) return;
-    const row = e.target.closest('.row[draggable="true"]');
-    if (!row) return;
     e.preventDefault();
-    const from = dragId;
-    const to = row.dataset.id;
-    clearDragMarks();
-    if (from && to && from !== to) window.actions?.reorderAccounts(from, to);
+    const row = e.target.closest('.row[draggable="true"]');
+    if (row?.dataset.id) dropTargetId = row.dataset.id;
+    commitDrag();
   });
-  document.addEventListener("dragend", clearDragMarks);
+  // WKWebView 下 dragend 可能先于 drop：用最后悬停目标兜底提交
+  document.addEventListener("dragend", commitDrag);
 }
 
 export function openConfirmModal(m) {
