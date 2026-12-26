@@ -59,6 +59,16 @@ function runAttr(expr, event) {
   }
 }
 
+// 账号行拖拽排序：单一委派入口，不绑定逐行监听器
+let dragId = null;
+
+function clearDragMarks() {
+  dragId = null;
+  document.querySelectorAll(".row.dragging, .row.drop-target").forEach((el) => {
+    el.classList.remove("dragging", "drop-target");
+  });
+}
+
 export function installDelegation() {
   document.addEventListener("click", (e) => {
     const el = e.target.closest("[click]");
@@ -76,6 +86,35 @@ export function installDelegation() {
     if (!el) return;
     runAttr(el.getAttribute("blur") || "", e);
   }, true);
+
+  document.addEventListener("dragstart", (e) => {
+    const row = e.target.closest('.row[draggable="true"]');
+    if (!row) return;
+    dragId = row.dataset.id;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", dragId || "");
+    row.classList.add("dragging");
+  });
+  document.addEventListener("dragover", (e) => {
+    if (!dragId) return;
+    const row = e.target.closest('.row[draggable="true"]');
+    if (!row || row.dataset.id === dragId) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    document.querySelectorAll(".row.drop-target").forEach((el) => el.classList.remove("drop-target"));
+    row.classList.add("drop-target");
+  });
+  document.addEventListener("drop", (e) => {
+    if (!dragId) return;
+    const row = e.target.closest('.row[draggable="true"]');
+    if (!row) return;
+    e.preventDefault();
+    const from = dragId;
+    const to = row.dataset.id;
+    clearDragMarks();
+    if (from && to && from !== to) window.actions?.reorderAccounts(from, to);
+  });
+  document.addEventListener("dragend", clearDragMarks);
 }
 
 export function openConfirmModal(m) {

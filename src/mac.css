@@ -424,6 +424,22 @@ html.mac .row.active {
   background: var(--card);
   box-shadow: 0 0 0 1.5px var(--green-ring), inset 0 1px 0 var(--card-hi), var(--shadow-card);
 }
+html.mac .row.drop-target {
+  box-shadow: 0 0 0 2px var(--accent-ring), var(--shadow-card);
+}
+html.mac .drag-handle { color: var(--label-2); width: 14px; opacity: .5; }
+html.mac .current-banner {
+  margin: 4px 2px 12px;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: 0 0 0 .5px var(--card-edge), inset 0 1px 0 var(--card-hi);
+  color: var(--label-2);
+}
+html.mac .current-banner b { color: var(--label); }
+html.mac .current-banner .cb-label,
+html.mac .current-banner .cb-ident { color: var(--label-2); font-family: var(--body); }
 html.mac .row.force {
   background: var(--card);
   box-shadow: 0 0 0 1.5px var(--accent-ring), inset 0 1px 0 var(--card-hi), var(--shadow-card);

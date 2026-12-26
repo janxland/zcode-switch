@@ -245,6 +245,44 @@ input:focus-visible,
 }
 .row:hover, .row:focus-within { border-color: var(--hairline); background: var(--panel-2); }
 .row.active { border-color: #3b4a3d; background: #1d241f; }
+.row.dragging { opacity: .45; }
+.row.drop-target { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }
+
+.drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 24px;
+  color: var(--ink-mute);
+  cursor: grab;
+  opacity: .55;
+  user-select: none;
+}
+.drag-handle:hover { opacity: 1; }
+.drag-handle:active { cursor: grabbing; }
+.drag-handle .ic { margin: 0; }
+
+.current-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--mint-dim);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 13px;
+  color: var(--ink-dim);
+}
+.current-banner b { color: var(--mint); font-weight: 600; }
+.current-banner .cb-label { color: var(--ink-mute); }
+.current-banner .cb-ident { font-family: var(--mono); font-size: 12px; color: var(--ink-mute); }
+.current-banner.unsaved { border-color: var(--amber-deep); }
+.current-banner.unsaved .cb-label { color: var(--amber); }
+.current-banner.none { border-color: var(--hairline); color: var(--ink-mute); }
 
 .notch {
   position: absolute;

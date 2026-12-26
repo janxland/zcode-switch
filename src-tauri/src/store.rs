@@ -148,6 +148,9 @@ pub struct Settings {
     /// 到点自动领取（默认关，依赖 auto_claim）：活动开始后触发一次自动领取。
     #[serde(default)]
     pub claim_at_effective: Option<bool>,
+    /// 账号库自定义排序；未列入的账号按创建时间排在末尾。
+    #[serde(default)]
+    pub account_order: Vec<String>,
 }
 
 impl Settings {
@@ -722,8 +725,41 @@ pub fn list_accounts(paths: &Paths) -> Result<Vec<Account>, String> {
             }
         }
     }
-    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.name.cmp(&b.name)));
+    apply_account_order(&mut out, &load_settings(paths).account_order);
     Ok(out)
+}
+
+/// 单一排序入口：按自定义顺序排，未列入者按创建时间跟在末尾。
+fn apply_account_order(accounts: &mut [Account], order: &[String]) {
+    let pos = |id: &str| order.iter().position(|x| x == id).unwrap_or(usize::MAX);
+    accounts.sort_by(|a, b| {
+        pos(&a.id)
+            .cmp(&pos(&b.id))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// 保存拖拽后的账号顺序；过滤非法/重复/不存在的 id，并补齐未列入的账号。
+pub fn save_account_order(paths: &Paths, ids: &[String]) -> Result<(), String> {
+    let existing: Vec<Account> = list_accounts(paths)?;
+    let known: Vec<&str> = existing.iter().map(|a| a.id.as_str()).collect();
+    let mut order: Vec<String> = Vec::with_capacity(existing.len());
+    for id in ids {
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && known.contains(&id.as_str()) && !order.contains(id)
+        {
+            order.push(id.clone());
+        }
+    }
+    for id in known {
+        if !order.iter().any(|x| x == id) {
+            order.push(id.to_string());
+        }
+    }
+    let mut s = load_settings(paths);
+    s.account_order = order;
+    save_settings(paths, &s)
 }
 
 pub fn save_account(paths: &Paths, acc: &Account) -> Result<(), String> {
@@ -1779,6 +1815,28 @@ mod tests {
         let home = std::env::temp_dir().join(format!("zsw-store-test-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(home.join(".zcode-switch")).unwrap();
         Paths { home: home.clone(), data_root: home }
+    }
+
+    #[test]
+    fn account_order_places_listed_first_and_appends_rest() {
+        let mk = |id: &str, created: &str| Account {
+            id: id.into(),
+            name: id.into(),
+            created_at: created.into(),
+            updated_at: created.into(),
+            hash: String::new(),
+            credentials: serde_json::json!({}),
+            config: None,
+            virtual_device_mid: None,
+            virtual_arms_uid: None,
+        };
+        let mut v = vec![
+            mk("a", "2026-01-01 00:00"),
+            mk("b", "2026-01-02 00:00"),
+            mk("c", "2026-01-03 00:00"),
+        ];
+        apply_account_order(&mut v, &["c".into(), "ghost".into(), "a".into()]);
+        assert_eq!(v.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["c", "a", "b"]);
     }
 
     /// 老版本历史（无时间字段）必须可读；新记录要带 startsAt/endsAt/effectiveAt。

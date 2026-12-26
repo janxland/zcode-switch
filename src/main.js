@@ -450,6 +450,21 @@ const actions = {
     });
   },
 
+  async reorderAccounts(fromId, toId) {
+    if (busy || uiLocked() || fromId === toId || !state) return;
+    const ids = state.accounts.map((a) => a.id);
+    const from = ids.indexOf(fromId);
+    const to = ids.indexOf(toId);
+    if (from < 0 || to < 0) return;
+    ids.splice(from, 1);
+    ids.splice(to, 0, fromId);
+    await guard(async () => {
+      await invoke("reorder_accounts", { ids });
+      await refresh();
+      render();
+    });
+  },
+
   async rename(id) {
     renaming = id; render();
     const input = document.querySelector(`.row[data-id="${id}"] .rename-input`);
@@ -1733,9 +1748,10 @@ function renderInner() {
       ? t("m.refreshCooldownSec", { n: rowCd })
       : t("btn.acctRefreshTitle");
     return `
-    <div class="row${isActive ? " active" : ""}" data-id="${a.id}">
+    <div class="row${isActive ? " active" : ""}" data-id="${a.id}" draggable="true">
       <div class="row-top">
         <span class="notch" style="background:${notchColor(a.id)}"></span>
+        <span class="drag-handle" title="${esc(t("m.dragSort"))}" aria-label="${esc(t("m.dragSort"))}">${ic("grip", 14)}</span>
         <div class="row-main">
           <div class="row-name">${esc(a.name)}${tierBadgeFor(a.id)}${isActive ? `<span class="tag-use">${t("btn.inUse")}</span>` : ""}${a.has_user_info === false ? `<span class="tag-relogin" title="${esc(t("btn.reloginTitle"))}">${t("btn.relogin")}</span>` : ""}${a.jwt_expired ? `<span class="tag-relogin" title="${esc(t("btn.jwtExpiredTitle"))}">${t("btn.jwtExpired")}</span>` : ""}</div>
           <div class="row-meta">${meta}</div>
@@ -1756,13 +1772,20 @@ function renderInner() {
     </div>`;
   }).join("");
 
+  const liveIdent = [s.live_identity?.username, s.live_identity?.email].filter(Boolean).join(" · ");
+  const currentHtml = !s.live_logged_in
+    ? `<div class="current-banner none">${esc(t("m.currentLoginNone"))}</div>`
+    : active
+      ? `<div class="current-banner"><span class="cb-label">${esc(t("m.currentLogin"))}</span><b>${esc(active.name)}</b>${liveIdent ? `<span class="cb-ident">${esc(liveIdent)}</span>` : ""}</div>`
+      : `<div class="current-banner unsaved"><span class="cb-label">${esc(t("m.currentLoginUnsaved"))}</span>${liveIdent ? `<span class="cb-ident">${esc(liveIdent)}</span>` : ""}</div>`;
+
   const listHtml = s.accounts.length === 0
     ? `<div class="empty">
          <div class="glyph">${ic("empty", 34)}</div>
          ${t("m.emptyTitle")}<br>
          ${t("m.emptyBody")}
        </div>`
-    : rows;
+    : currentHtml + rows;
 
   const claimableCount = s.accounts.filter((a) => (claimable[a.id]?.plans || []).length > 0).length;
 

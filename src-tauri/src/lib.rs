@@ -226,6 +226,14 @@ async fn capture_current(app: AppHandle, name: Option<String>, update_existing: 
 }
 
 #[tauri::command]
+async fn reorder_accounts(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
+    let _guard = store_guard();
+    let r = store::save_account_order(&Paths::detect(), &ids);
+    rebuild_tray(&app);
+    r
+}
+
+#[tauri::command]
 async fn rename_account(app: AppHandle, id: String, name: String) -> Result<Account, String> {
     let _guard = store_guard();
     let r = store::rename_account(&Paths::detect(), &id, &name);
@@ -1803,6 +1811,7 @@ pub fn run() {
             app_version,
             capture_check,
             capture_current,
+            reorder_accounts,
             rename_account,
             delete_account,
             update_account_from_live,
