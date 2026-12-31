@@ -775,6 +775,8 @@ struct PendingOAuth {
     upstream: String,
     state: String,
     flow: String,
+    /// 本次 flow 的设备指纹，手动回调换 token 时必须沿用。
+    mid: String,
 }
 
 #[derive(Clone)]
@@ -799,30 +801,27 @@ async fn oauth_providers() -> Result<Vec<oauth::OAuthProvider>, String> {
     Ok(oauth::OAUTH_PROVIDERS.to_vec())
 }
 
+fn effective_deadline_ms(server_expires_at_ms: u128) -> u128 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::cmp::min(server_expires_at_ms, now + u128::from(oauth::FLOW_TIMEOUT_MS))
+}
+
+/// 添加账号：只创建 OAuth flow 并返回授权链接，登录由系统浏览器完成。
+/// 前端弹窗展示链接（可复制 / 在浏览器打开），poll 就绪或手动粘贴回调链接后落库。
 #[tauri::command]
 async fn oauth_begin(app: AppHandle, provider: String) -> Result<serde_json::Value, String> {
     if !oauth::OAUTH_PROVIDERS.iter().any(|p| p.id == provider) {
         return Err(i18n::trf("err.oauth.unknown_provider", &[("provider", &provider)]));
     }
-    let proxy_url: Option<tauri::Url> = match load_settings(&Paths::detect()).auth_proxy() {
-        Some(p) => {
-            let norm = oauth::parse_proxy_url(p)?;
-            Some(norm.parse::<tauri::Url>().map_err(|e| i18n::trf("err.proxy.invalid", &[("e", &e.to_string())]))?)
-        }
-        None => None,
-    };
     *pending_oauth_guard() = None;
-    if let Some(w) = app.get_webview_window("login") {
-        let _ = w.close();
-    }
     let flow = uuid::Uuid::new_v4().to_string();
-    let use_proxy = proxy_url.is_some();
-    flowlog::log(&flow, "begin", &format!("provider={provider} proxy={}", if use_proxy { "on" } else { "off" }));
+    flowlog::log(&flow, "begin", &format!("provider={provider}"));
     let mid = uuid::Uuid::new_v4().to_string();
     let (p_init, m_init) = (provider.clone(), mid.clone());
-    let init = match tauri::async_runtime::spawn_blocking(move || oauth::init_flow(&p_init, &m_init))
-        .await
-    {
+    let init = match tauri::async_runtime::spawn_blocking(move || oauth::init_flow(&p_init, &m_init)).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             flowlog::log(&flow, "init-fail", &e);
@@ -842,31 +841,17 @@ async fn oauth_begin(app: AppHandle, provider: String) -> Result<serde_json::Val
         let srv_flow = init.poll_url.rsplit('/').next().unwrap_or("");
         let expires_in = init.expires_at_ms.saturating_sub(now) / 1000;
         let authorize = init.authorize_url.split('?').next().unwrap_or("");
-        let mode = if provider == "zai" { "official-login+relay" } else { "direct" };
         flowlog::log(
             &flow,
             "init-ok",
-            &format!("mode={mode} authorize={authorize} server_flow={srv_flow} expires_in={expires_in}s interval={}ms", init.poll_interval_ms),
+            &format!("authorize={authorize} server_flow={srv_flow} expires_in={expires_in}s interval={}ms", init.poll_interval_ms),
         );
     }
-    // zai 第二段接力用规范化入口（chat.z.ai/auth?...）：直接打原始 /api/oauth/authorize
-    // 会因缺少 chat.z.ai 会话被弹回登录页；走 /auth 可完成登录/SSO。
-    // 非 zai 或未规范化时 authorize_url 就是服务端原始地址。
-    let url = init.authorize_url.clone();
-    // zai：首屏用服务端原始授权端点 /api/oauth/authorize（未登录时它自己 307 到 /auth
-    // 建立会话，已登录时直接发码）。不能用 normalize 后的 /auth?... —— 那个页面登录成功后
-    // 会把 redirect 拼成 /auth/oauth/authorize，回到登录页形成死循环。
-    // 手机号 / 邮箱都由辅助条在 chat.z.ai 页内切换完成：登录会话与本次 flow 同域，
-    // relay 回原始授权端点即可直接发码；不再整页跳中国站（跨域会丢会话）。
-    let entry_url = if provider == "zai" {
-        init.raw_authorize_url.clone()
-    } else {
-        url.clone()
-    };
+    let deadline_ms = effective_deadline_ms(init.expires_at_ms);
     let poll_cfg = PollCfg {
         url: init.poll_url.clone(),
         token: init.poll_token.clone(),
-        expires_at_ms: init.expires_at_ms,
+        expires_at_ms: deadline_ms,
         interval_ms: init.poll_interval_ms,
     };
     *pending_oauth_guard() = Some(PendingOAuth {
@@ -874,274 +859,47 @@ async fn oauth_begin(app: AppHandle, provider: String) -> Result<serde_json::Val
         upstream: init.upstream_provider.clone(),
         state: init.state.clone(),
         flow: flow.clone(),
+        mid: mid.clone(),
     });
+    spawn_poll_loop(app, provider.clone(), init.upstream_provider.clone(), flow.clone(), mid, poll_cfg);
+    Ok(json!({
+        "flow": flow,
+        "provider": provider,
+        "authorize_url": init.authorize_url,
+        "expires_at_ms": deadline_ms,
+        "poll_interval_ms": init.poll_interval_ms,
+    }))
+}
 
-    let login_root = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| i18n::trf("err.oauth.appdata", &[("e", &e.to_string())]))?
-        .join("login-webview");
-    sweep_login_profiles(&login_root);
-    let profile_dir = login_root.join(&flow);
-
-    let app2 = app.clone();
-    let (provider2, state2, flow2, mid2) = (provider.clone(), init.state.clone(), flow.clone(), mid.clone());
-    let flow_close = flow.clone();
-    // relay 目标用服务端原始授权端点：已登录时直接发码/回调，避免 normalize 的 /auth 页面
-    // 在 GitHub / 邮箱登录后又被当成登录页，形成 /auth → /api/oauth/authorize → /auth/oauth/authorize 循环。
-    let relay_to = if provider == "zai" {
-        init.raw_authorize_url.clone()
-    } else {
-        url.clone()
-    };
-    let relay_to2 = relay_to.clone();
-    // relay 目标本身是 /auth?client_id=<CLI>，也是登录页形态。
-    // 用 client_id 区分「官网登录入口」与「CLI 授权入口」，避免 relay 落地后被误判为「回到登录页」重新武装。
-    let cli_client_id: Option<String> = url
-        .parse::<tauri::Url>()
-        .ok()
-        .and_then(|u| u.query_pairs().find(|(k, _)| k == "client_id").map(|(_, v)| v.into_owned()));
-    let cli_client_id_nav = cli_client_id.clone();
-    let relay_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(provider == "zai"));
-    let relay_armed2 = relay_armed.clone();
-    let relay_armed3 = relay_armed.clone();
-    let flow_relay = flow.clone();
-    let flow_relay2 = flow.clone();
-    let flow_nav = flow.clone();
-    let log_nav = provider == "zai";
-    let mut builder = tauri::WebviewWindowBuilder::new(
-        &app,
-        "login",
-        tauri::WebviewUrl::External(entry_url.parse::<tauri::Url>().map_err(|e| i18n::trf("err.oauth.bad_authorize_url", &[("e", &e.to_string())]))?),
-    )
-    .title(i18n::tr("title.login"))
-    .theme(Some(tauri::Theme::Dark))
-    .inner_size(480.0, 680.0)
-    .min_inner_size(420.0, 560.0)
-    .resizable(true)
-    .user_agent(oauth::LOGIN_WINDOW_UA)
-    .data_directory(profile_dir);
-    if let Some(u) = proxy_url {
-        // Tauri 2.11.5 的 WebviewWindowBuilder::proxy_url 只保存字段，没有下发到 wry/WebView2，
-        // Windows 上实际不生效（日志 proxy=on 但出口 IP 仍是国内，页面继续跳 zchat）。
-        // 用 WebView2 的 --proxy-server 启动参数兜底；proxy_url 保留给支持它的平台。
-        let proxy = u.as_str().trim_end_matches('/').to_string();
-        builder = builder
-            .proxy_url(u)
-            .additional_browser_args(&format!(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --proxy-server={proxy}"
-            ));
-    }
-    // z.ai：邮箱 / 手机号两个表单在同一个登录页上（手机号默认隐藏），页内切换优先，
-    // 页面每次加载后注入按钮条，用户随时可切回邮箱登录 / 邮箱注册
-    if provider == "zai" {
-        let assist = oauth::zai_email_assist_script(&init.authorize_url);
-        let assist_load = assist.clone();
-        let flow_load = flow.clone();
-        builder = builder.on_page_load(move |wv, payload| {
-            if let tauri::webview::PageLoadEvent::Finished = payload.event() {
-                flowlog::log(&flow_load, "assist", "inject on-page-load");
-                let _ = wv.eval(&assist_load);
-            }
-        });
-        // 首次导航可能早于 on_page_load 注册生效，窗口起来后再补几次注入（脚本幂等，重复执行无副作用）
-        let app_assist = app.clone();
-        let flow_assist = flow.clone();
-        std::thread::spawn(move || {
-            let mut logged = false;
-            for _ in 0..10 {
-                std::thread::sleep(std::time::Duration::from_millis(1000));
-                let ours = pending_oauth_guard().as_ref().map(|p| p.flow == flow_assist).unwrap_or(false);
-                if !ours {
-                    return;
-                }
-                let Some(w) = app_assist.get_webview_window("login") else { return };
-                if w.eval(&assist).is_ok() && !logged {
-                    flowlog::log(&flow_assist, "assist", "inject boost");
-                    logged = true;
-                }
-            }
-        });
-    }
-    builder
-    .on_navigation(move |url| {
-        if url.scheme() == "zcode" {
-            let full = url.to_string();
-            let (app3, p3, s3, f3, m3) = (app2.clone(), provider2.clone(), state2.clone(), flow2.clone(), mid2.clone());
-            tauri::async_runtime::spawn(async move {
-                finish_oauth(&app3, p3, s3, f3, m3, &full).await;
-            });
-            return false;
-        }
-        if log_nav && url.host_str().map_or(false, is_zai_login_host) {
-            // 只标记是否带 error 参数，不落 query（可能含 code / state 等敏感值）
-            let mark = if url.query().map_or(false, |q| q.contains("error")) { " (error)" } else { "" };
-            flowlog::log(&flow_nav, "nav", &format!("{}{}{}", url.host_str().unwrap_or(""), url.path(), mark));
-        }
-        let nav_host = url.host_str().unwrap_or("");
-        let nav_path = url.path();
-        // 接力状态跟随登录态：授权链路中收枪（避免打断正在进行的授权），
-        // 回到登录页（含第三方登录入口）重新武装，保证再次登录完成后仍能取码
-        if is_zai_login_host(nav_host) {
-            if is_authorize_page(nav_path) {
-                if relay_armed2.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    flowlog::log(&flow_relay, "relay-disarm", &format!("{nav_host}{nav_path}"));
-                }
-            } else if is_login_page(nav_path) && !is_cli_authorize_entry(url, cli_client_id_nav.as_deref()) {
-                if !relay_armed2.load(std::sync::atomic::Ordering::SeqCst) {
-                    flowlog::log(&flow_relay, "relay-rearm", &format!("{nav_host}{nav_path}"));
-                    relay_armed2.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-        }
-        // zai 第一段（登录页）完成 → 接力到本次 flow 的授权入口取码（此时已登录，不再要求手机号）
-        if is_zai_login_host(nav_host)
-            && !is_login_page(nav_path)
-            && !is_authorize_page(nav_path)
-            && relay_armed2.swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            flowlog::log(
-                &flow_relay,
-                "zai-relay",
-                &format!("nav {}{} -> authorize", url.host_str().unwrap_or(""), url.path()),
-            );
-            let target = relay_to.clone();
-            let app4 = app2.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                if let Some(w) = app4.get_webview_window("login") {
-                    if let Ok(t) = target.parse::<tauri::Url>() {
-                        let _ = w.navigate(t);
-                    }
-                }
-            });
-            log_after_relay(app2.clone(), flow_relay.clone(), 5000);
-        }
-        true
-    })
-    .build()
-    .map_err(|e| {
-        let mut pending = pending_oauth_guard();
-        if pending.as_ref().map(|p| p.flow == flow).unwrap_or(false) {
+#[tauri::command]
+async fn oauth_cancel(flow: Option<String>) -> Result<(), String> {
+    let mut pending = pending_oauth_guard();
+    if let Some(p) = pending.as_ref() {
+        if flow.as_deref().map(|f| f == p.flow).unwrap_or(true) {
+            let flow_id = p.flow.clone();
             *pending = None;
-        }
-        let m = i18n::trf("err.oauth.window", &[("e", &e.to_string())]);
-        flowlog::log(&flow, "window-fail", &m);
-        m
-    })?;
-    if let Some(w) = app.get_webview_window("login") {
-        w.on_window_event(move |e| {
-            if let tauri::WindowEvent::CloseRequested { .. } = e {
-                let mut pending = pending_oauth_guard();
-                if pending.as_ref().map(|p| p.flow == flow_close).unwrap_or(false) {
-                    flowlog::log(&flow_close, "cancelled", "");
-                    *pending = None;
-                }
-            }
-        });
-    }
-    // 官网登录成功后走的是 SPA 内部路由（history.replaceState），on_navigation 收不到事件，
-    // 所以再加一路轮询窗口 URL 兜底：一旦离开登录页、落到 z.ai 站点即接力取码
-    if provider == "zai" {
-        let app_relay = app.clone();
-        let armed = relay_armed3;
-        let target = relay_to2;
-        let fl = flow_relay2;
-        let guard_flow = flow.clone();
-        let cli_client_id_poll = cli_client_id.clone();
-        std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-            while std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1000));
-                let ours = pending_oauth_guard().as_ref().map(|p| p.flow == guard_flow).unwrap_or(false);
-                if !ours {
-                    return;
-                }
-                let Some(w) = app_relay.get_webview_window("login") else { return };
-                let Ok(u) = w.url() else { continue };
-                let host = u.host_str().unwrap_or("");
-                let path = u.path();
-                if !is_zai_login_host(host) {
-                    continue;
-                }
-                if is_authorize_page(path) {
-                    armed.store(false, std::sync::atomic::Ordering::SeqCst);
-                    continue;
-                }
-                if is_login_page(path) {
-                    if !is_cli_authorize_entry(&u, cli_client_id_poll.as_deref()) {
-                        armed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    continue;
-                }
-                if !armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    continue; // 已被 on_navigation 那路接力
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1200)); // 留点时间让官网把回调收尾
-                flowlog::log(&fl, "zai-relay", &format!("poll {host}{} -> authorize", u.path()));
-                if let Ok(t) = target.parse::<tauri::Url>() {
-                    let _ = w.navigate(t);
-                }
-                log_after_relay(app_relay.clone(), fl.clone(), 5000);
-                return;
-            }
-        });
-    }
-    spawn_poll_loop(app.clone(), provider.clone(), init.upstream_provider.clone(), flow.clone(), mid, poll_cfg);
-    Ok(json!({ "opened": true, "provider": provider }))
-}
-
-/// 接力后留痕：几秒后把窗口实际落点写进日志，便于判断授权是否成功
-fn log_after_relay(app: AppHandle, flow: String, delay_ms: u64) {
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        if let Some(w) = app.get_webview_window("login") {
-            if let Ok(u) = w.url() {
-                flowlog::log(&flow, "zai-after", &format!("{}{}", u.host_str().unwrap_or(""), u.path()));
-            }
-        }
-    });
-}
-
-/// 登录 / 注册相关路径（含第三方入口与登录回调）：说明登录链路还没收尾，
-/// zai 接力不能在这些页面触发，否则会打断官网自己的回调跳转。
-fn is_login_page(path: &str) -> bool {
-    ["/auth", "/login", "/signin", "/sign-in", "/signup", "/sign-up", "/register", "/reset", "/forgot", "/oauth"]
-        .iter()
-        .any(|p| path.starts_with(p))
-}
-
-/// 已在授权链路中（授权入口 / 授权确认页）：让页面自行走完，不能再接力，
-/// 否则会把正在进行的授权打断，被服务端弹回登录页。
-/// 中国站 zchat.z.ai 的 `/auth/oauth/authorize` 就是正常授权确认页，必须按授权页处理。
-fn is_authorize_page(path: &str) -> bool {
-    path.ends_with("/oauth/authorize")
-}
-
-/// z.ai 登录链路涉及的域名：国际站主域 / 聊天域 / 中国站手机号入口。
-fn is_zai_login_host(host: &str) -> bool {
-    matches!(host, "z.ai" | "chat.z.ai" | "zchat.z.ai")
-}
-
-/// CLI 授权入口形态：/auth?client_id=<本次 flow 的 CLI client_id>。
-/// relay 导航到这里时不能再当成「回到登录页」重新武装，否则授权链路会反复 disarm/rearm。
-fn is_cli_authorize_entry(url: &tauri::Url, cli_client_id: Option<&str>) -> bool {
-    let Some(cli) = cli_client_id else { return false };
-    url.path() == "/auth"
-        && url.query_pairs().any(|(k, v)| k == "client_id" && v == cli)
-}
-
-/// 畸形路径一次性纠正：主动导航回本次 flow 的 authorize_url（参数沿用服务端下发值）。
-/// 用 AtomicBool 去重，避免在畸形路径与授权入口之间来回跳转。
-fn sweep_login_profiles(root: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
-    for e in entries.flatten() {
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_dir() && meta.modified().map(|m| m < cutoff).unwrap_or(false) {
-            let _ = std::fs::remove_dir_all(e.path());
+            flowlog::log(&flow_id, "cancelled", "");
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+async fn oauth_manual_callback(app: AppHandle, flow: String, callback_url: String) -> Result<serde_json::Value, String> {
+    let (provider, state, mid) = {
+        let pending = pending_oauth_guard();
+        match pending.as_ref() {
+            Some(p) if p.flow == flow => (p.provider.clone(), p.state.clone(), p.mid.clone()),
+            _ => return Err(i18n::tr("err.oauth.expired")),
+        }
+    };
+    let res = finish_oauth_result(provider, state, flow.clone(), mid, callback_url).await;
+    let res = match res {
+        Err(e) if e == "__superseded__" => Err(i18n::tr("err.oauth.expired")),
+        Err(e) if e == "__attribution__" => Err(i18n::tr("err.oauth.bad_cb")),
+        other => other,
+    };
+    emit_oauth_result(&app, &flow, res)
 }
 
 #[tauri::command]
@@ -1166,79 +924,80 @@ async fn set_auth_proxy(app: AppHandle, on: bool, url: Option<String>) -> Result
     Ok(())
 }
 
-async fn finish_oauth(app: &AppHandle, provider: String, state: String, flow: String, mid: String, callback_url: &str) {
-    let result = {
-        let provider = provider.clone();
-        let state = state.clone();
-        let flow = flow.clone();
-        let mid = mid.clone();
-        let callback_url = callback_url.to_string();
-        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
-            let upstream = {
-                let pending = pending_oauth_guard();
-                match pending.as_ref() {
-                    Some(p) if p.provider == provider && p.state == state && p.flow == flow => {
-                        p.upstream.clone()
-                    }
-                    Some(_) | None => {
-                        flowlog::log(&flow, "deeplink-superseded", "");
-                        return Err("__superseded__".into());
-                    }
-                }
-            };
-            let (code, cb_state) = match oauth::parse_callback(&callback_url) {
-                Ok(oauth::CallbackKind::Code { code, state }) => (code, state),
-                Ok(oauth::CallbackKind::Attribution) => {
-                    flowlog::log(&flow, "deeplink-attribution", "");
-                    return Err("__attribution__".into());
-                }
-                Err(e) => {
-                    flowlog::log(&flow, "deeplink-parse-fail", &e);
-                    return Err(e);
-                }
-            };
-            if cb_state != state {
-                flowlog::log(&flow, "deeplink-state-mismatch", "");
-                return Err(i18n::tr("err.oauth.state"));
-            }
-            let exchanged = match oauth::exchange_token(&upstream, &code, &state, &mid) {
-                Ok(v) => v,
-                Err(e) => {
-                    flowlog::log(&flow, "exchange-fail", &e);
-                    return Err(e);
-                }
-            };
-            match persist_oauth_account(&Paths::detect(), &provider, &upstream, &exchanged["raw"], &flow, &mid, false) {
-                Ok(v) => {
-                    flowlog::log(
-                        &flow,
-                        "persist-ok",
-                        &format!("channel=deeplink duplicate={}", v.get("duplicate").is_some()),
-                    );
-                    Ok(v)
-                }
-                Err(e) => {
-                    if e != "__superseded__" {
-                        flowlog::log(&flow, "persist-fail", &format!("channel=deeplink {e}"));
-                    }
-                    Err(e)
+async fn finish_oauth_result(
+    provider: String,
+    state: String,
+    flow: String,
+    mid: String,
+    callback_url: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let upstream = {
+            let pending = pending_oauth_guard();
+            match pending.as_ref() {
+                Some(p) if p.provider == provider && p.state == state && p.flow == flow => p.upstream.clone(),
+                Some(_) | None => {
+                    flowlog::log(&flow, "manual-superseded", "");
+                    return Err("__superseded__".into());
                 }
             }
-        })
-        .await
-        .unwrap_or_else(|e| Err(i18n::trf("err.oauth.flow", &[("e", &e.to_string())])))
-    };
+        };
+        let (code, cb_state) = match oauth::parse_callback(&callback_url) {
+            Ok(oauth::CallbackKind::Code { code, state }) => (code, state),
+            Ok(oauth::CallbackKind::Attribution) => {
+                flowlog::log(&flow, "manual-attribution", "");
+                return Err("__attribution__".into());
+            }
+            Err(e) => {
+                flowlog::log(&flow, "manual-parse-fail", &e);
+                return Err(e);
+            }
+        };
+        if cb_state != state {
+            flowlog::log(&flow, "manual-state-mismatch", "");
+            return Err(i18n::tr("err.oauth.state"));
+        }
+        let exchanged = match oauth::exchange_token(&upstream, &code, &state, &mid) {
+            Ok(v) => v,
+            Err(e) => {
+                flowlog::log(&flow, "exchange-fail", &e);
+                return Err(e);
+            }
+        };
+        match persist_oauth_account(&Paths::detect(), &provider, &upstream, &exchanged["raw"], &flow, &mid, false) {
+            Ok(v) => {
+                flowlog::log(
+                    &flow,
+                    "persist-ok",
+                    &format!("channel=manual duplicate={}", v.get("duplicate").is_some()),
+                );
+                Ok(v)
+            }
+            Err(e) => {
+                if e != "__superseded__" {
+                    flowlog::log(&flow, "persist-fail", &format!("channel=manual {e}"));
+                }
+                Err(e)
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(i18n::trf("err.oauth.flow", &[("e", &e.to_string())])))
+}
+
+fn emit_oauth_result(app: &AppHandle, flow: &str, result: Result<serde_json::Value, String>) -> Result<serde_json::Value, String> {
     if let Err(e) = &result {
         if deeplink_err_soft(e) {
             let ours = pending_oauth_guard().as_ref().map(|p| p.flow == flow).unwrap_or(false);
             if ours {
-                flowlog::log(&flow, "soft-fail", e);
-                let _ = app.emit("oauth://done", &json!({ "ok": false, "soft": true, "error": e }));
+                flowlog::log(flow, "soft-fail", e);
+                let _ = app.emit("oauth://done", &json!({ "ok": false, "soft": true, "error": e, "flow": flow }));
             }
-            return;
+            return result;
         }
     }
-    finalize_oauth_result(app, result);
+    finalize_oauth_result(app, flow, result.clone());
+    result
 }
 
 fn deeplink_err_soft(e: &str) -> bool {
@@ -1351,7 +1110,7 @@ fn persist_oauth_account(
     Ok(json!({ "id": acc.id, "name": acc.name, "provider": provider }))
 }
 
-fn finalize_oauth_result(app: &AppHandle, result: Result<serde_json::Value, String>) {
+fn finalize_oauth_result(app: &AppHandle, flow: &str, result: Result<serde_json::Value, String>) {
     if let Err(e) = &result {
         if e == "__superseded__" || e == "__attribution__" {
             return;
@@ -1361,8 +1120,14 @@ fn finalize_oauth_result(app: &AppHandle, result: Result<serde_json::Value, Stri
         let _ = w.close();
     }
     let payload = match result {
-        Ok(v) => v,
-        Err(e) => json!({ "ok": false, "error": e }),
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("flow".into(), json!(flow));
+            }
+            v
+        }
+        Err(e) => json!({ "ok": false, "error": e, "flow": flow }),
     };
     let _ = app.emit("oauth://done", &payload);
 }
@@ -1399,7 +1164,7 @@ fn spawn_poll_loop(app: AppHandle, provider: String, upstream: String, flow: Str
                         }
                         Err(_) => {}
                     }
-                    finalize_oauth_result(&app, result);
+                    finalize_oauth_result(&app, &flow, result);
                     return;
                 }
                 Err(e) => {
@@ -1409,7 +1174,7 @@ fn spawn_poll_loop(app: AppHandle, provider: String, upstream: String, flow: Str
                     }
                     flowlog::log(&flow, "poll-fail", &e);
                     *pending_oauth_guard() = None;
-                    finalize_oauth_result(&app, Err(e));
+                    finalize_oauth_result(&app, &flow, Err(e));
                     return;
                 }
             }
@@ -1423,7 +1188,7 @@ fn spawn_poll_loop(app: AppHandle, provider: String, upstream: String, flow: Str
                 }
                 flowlog::log(&flow, "poll-timeout", "");
                 *pending_oauth_guard() = None;
-                finalize_oauth_result(&app, Err(i18n::tr("err.oauth.expired")));
+                finalize_oauth_result(&app, &flow, Err(i18n::tr("err.oauth.expired")));
                 return;
             }
             let sleep = (deadline - now).min(cfg.interval_ms as u128) as u64;
@@ -1835,6 +1600,8 @@ pub fn run() {
             log_client_error,
             oauth_providers,
             oauth_begin,
+            oauth_cancel,
+            oauth_manual_callback,
             set_auth_proxy,
             kill_zcode,
             set_behavior,

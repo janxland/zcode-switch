@@ -33,6 +33,7 @@ const REDIRECT_ENC: &str = "zcode%3A%2F%2Foauth%2Fcallback";
 /// 登录页把「邮箱表单」和「手机号表单」放在同一个页面上（手机号表单默认隐藏），所以按钮一律
 /// 先在页内找切换入口点一下；只有当前页确实没有可切入口、或人还停在 GitHub / Google 等第三方
 /// 域名时，才整页跳回 z.ai 入口，并用 sessionStorage 记住意图，落地后自动补点直到停在目标表单。
+#[allow(dead_code)]
 const ZAI_EMAIL_ASSIST_JS: &str = r##"(function () {
   var ENTRY = __ZSW_ENTRY__;
   var PHONE_ENTRY = __ZSW_PHONE_ENTRY__;
@@ -459,6 +460,7 @@ const ZAI_EMAIL_ASSIST_JS: &str = r##"(function () {
   boot();
 })();"##;
 
+#[allow(dead_code)]
 pub fn zai_email_assist_script(entry_url: &str) -> String {
     let lit = |s: String| serde_json::Value::String(s).to_string();
     ZAI_EMAIL_ASSIST_JS
@@ -544,6 +546,7 @@ pub struct FlowInit {
     pub authorize_url: String,
     /// 服务端原始 authorize_url（/api/oauth/authorize），首屏直接用它：未登录服务端 307 到登录页，
     /// 已登录直接发码，避免 normalize 后的 /auth 页面把 redirect 拼成 /auth/oauth/authorize 死循环。
+    #[allow(dead_code)]
     pub raw_authorize_url: String,
     /// 本次 flow 的上游 provider（当前恒等于本地 id；保留字段是为了落库时能判断是否换业务令牌）。
     pub upstream_provider: String,
@@ -760,15 +763,22 @@ pub enum CallbackKind {
 }
 
 pub fn parse_callback(url: &str) -> Result<CallbackKind, String> {
-    let rest = url
-        .strip_prefix("zcode://oauth/callback")
-        .ok_or_else(|| crate::i18n::tr("err.oauth.not_callback"))?;
-    let qs = rest.trim_start_matches('?');
+    let s = url.trim();
+    let s = s.split('#').next().unwrap_or(s);
+    let qs = if let Some(rest) = s.strip_prefix("zcode://oauth/callback") {
+        rest.trim_start_matches('?')
+    } else if let Some(idx) = s.find('?') {
+        &s[idx + 1..]
+    } else if s.contains("code=") || s.contains("authCode=") {
+        s
+    } else {
+        return Err(crate::i18n::tr("err.oauth.not_callback"));
+    };
     let mut code = String::new();
     let mut state = String::new();
     let mut has_attribution = false;
     for kv in qs.split('&') {
-        let (k, v) = kv.split_once('=').ok_or_else(|| crate::i18n::tr("err.oauth.bad_cb"))?;
+        let Some((k, v)) = kv.split_once('=') else { continue };
         match urldecode(k).as_str() {
             "authCode" => code = urldecode(v),
             "code" if code.is_empty() => code = urldecode(v),

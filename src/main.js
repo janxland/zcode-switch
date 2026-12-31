@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { esc, toast, openPwModal, openConfirmModal, openProviderModal, openActivityModal, updateActivityModal, activityToast, installDelegation, dismissSplash, isDraggingRow } from "./ui.js";
+import { esc, toast, openPwModal, openConfirmModal, openProviderModal, openLoginModal, openActivityModal, updateActivityModal, activityToast, installDelegation, dismissSplash, isDraggingRow } from "./ui.js";
 import { ic } from "./icons.js";
 import { init, t, has, lang, localeTag, stripErr } from "./i18n.js";
 import { IS_MAC, initGlass, refreshGlassTargets } from "./glass.js";
@@ -22,6 +22,10 @@ let refreshClaim = { running: false, done: 0, total: 0, cooldownUntil: 0 };
 let acctRefreshBusy = {};
 let acctRefreshCooldown = {};
 let refreshTicker = null;
+let activeLoginModal = null;
+let currentLoginFlow = null;
+let inFlightLoginId = 0;
+let earlyDoneEvents = {};
 
 // 活动中心：已探测到的活动（accountId -> ClaimPlan[]，含 campaign 元数据）
 let activities = {};
@@ -615,11 +619,51 @@ const actions = {
     openProviderModal({
       providers,
       onPick: async (id) => {
+        const reqId = ++inFlightLoginId;
+        if (activeLoginModal) {
+          activeLoginModal.close(true);
+          activeLoginModal = null;
+        }
+        if (currentLoginFlow) {
+          const oldFlow = currentLoginFlow;
+          currentLoginFlow = null;
+          invoke("oauth_cancel", { flow: oldFlow }).catch(() => {});
+        }
+        earlyDoneEvents = {};
+
         try {
-          await invoke("oauth_begin", { provider: id });
-          toast(t("m.loginWindowOpened"), "ok", t("m.loginWindowDetail"));
+          const flowInfo = await invoke("oauth_begin", { provider: id });
+          if (inFlightLoginId !== reqId) {
+            if (flowInfo?.flow) invoke("oauth_cancel", { flow: flowInfo.flow }).catch(() => {});
+            return;
+          }
+          const flow = flowInfo?.flow;
+          const early = flow ? earlyDoneEvents[flow] : null;
+          if (early && !early.soft) {
+            earlyDoneEvents = {};
+            handleOauthDone(early);
+            return;
+          }
+          currentLoginFlow = flow;
+          activeLoginModal = openLoginModal(flowInfo, {
+            onCancel: () => {
+              if (currentLoginFlow === flow) {
+                currentLoginFlow = null;
+              }
+              activeLoginModal = null;
+            },
+          });
+          if (early && early.soft) {
+            earlyDoneEvents = {};
+            activeLoginModal.setError?.(early.error);
+            handleOauthDone(early);
+          }
         } catch (e) {
-          toast(stripErr(e), "err");
+          if (inFlightLoginId === reqId) {
+            if (e !== "__superseded__" && e !== "__cancelled__") {
+              toast(stripErr(e), "err");
+            }
+          }
         }
       },
     });
@@ -1972,8 +2016,7 @@ listen("captcha://interactive", () => {
   claimWaiter.finish({ ok: false, code: "interactive" });
 });
 
-listen("oauth://done", (ev) => {
-  const p = ev.payload || {};
+function handleOauthDone(p) {
   if (p.ok === false) {
     if (p.soft) {
       toast(t("m.oauthSoft", { err: p.error || t("m.unknownErr") }), "warn", t("m.oauthSoftDetail"));
@@ -1988,6 +2031,35 @@ listen("oauth://done", (ev) => {
   }
   toast(t("m.oauthOk", { name: p.name }), "ok", t("m.oauthOkDetail"));
   refresh().then(() => { if (!uiLocked()) { render(); enrollAccounts(); } }).catch(() => {});
+}
+
+listen("oauth://done", (ev) => {
+  const p = ev.payload || {};
+  const flow = p.flow;
+
+  if (activeLoginModal) {
+    if (flow && activeLoginModal.flow !== flow) {
+      return;
+    }
+    if (p.ok) {
+      activeLoginModal.close(false);
+      activeLoginModal = null;
+      currentLoginFlow = null;
+    } else if (p.soft) {
+      activeLoginModal.setError?.(p.error);
+    } else {
+      activeLoginModal.close(false);
+      activeLoginModal = null;
+      currentLoginFlow = null;
+    }
+    handleOauthDone(p);
+    return;
+  }
+
+  if (inFlightLoginId > 0 && flow) {
+    earlyDoneEvents[flow] = p;
+    return;
+  }
 });
 
 listen("activity-probe-updated", () => {
