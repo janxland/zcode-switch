@@ -145,6 +145,8 @@ export const zh = {
   "s.activityProbeDesc": "开启后会先逐个探测已保存的账号，随后定期轮询。窗口最小化或关闭到托盘后仍会运行。探测只查询活动。",
   "s.claimAtEffective": "到点自动领取",
   "s.claimAtEffectiveDesc": "默认关，独立开关（不依赖「自动领取」）。活动到点后随机延迟 5–30 秒尝试领取一次；无可领套餐时不发请求；需要人工过验证码时会弹出验证窗口",
+  "s.claimSchedule": "周末福利定时领取",
+  "s.claimScheduleDesc": "开启后每天北京时间 21:00、00:00（官方发福利批次）自动刷新全部账号并领取可领套餐；验证码静默通过，需人工验证时弹出验证窗口",
   "act.startReminder": "「{name}」活动开始：{title}",
   "act.effectiveReminder": "「{name}」{title} 已生效，额度可用",
   "m.refreshClaimDone": "已刷新 {n} 个账号，{k} 个有可领套餐",

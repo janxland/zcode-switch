@@ -61,6 +61,7 @@ const actions = {
         hotSwitch: key === "hot" ? !state.hot_switch : null,
         activityProbe: key === "probe" ? !state.activity_probe : null,
         claimAtEffective: key === "atm" ? !state.claim_at_effective : null,
+        claimSchedule: key === "sch" ? !state.claim_schedule : null,
       });
       await refresh(); render();
       toast(t("s.savedToast"));
@@ -196,6 +197,7 @@ function render() {
       ${toggle(s.hot_switch, "actions.toggleBehavior('hot')", t("s.hotSwitch"), t("s.hotSwitchDesc"))}
       ${toggle(s.activity_probe, "actions.toggleBehavior('probe')", t("s.activityProbe"), t("s.activityProbeDesc"))}
       ${toggle(s.claim_at_effective, "actions.toggleBehavior('atm')", t("s.claimAtEffective"), t("s.claimAtEffectiveDesc"))}
+      ${toggle(s.claim_schedule, "actions.toggleBehavior('sch')", t("s.claimSchedule"), t("s.claimScheduleDesc"))}
       <label style="margin-top:14px">${t("s.authLabel")}</label>
       ${toggle(s.auth_proxy_on, "actions.toggleAuthProxy()", t("s.proxyToggle"), t("s.proxyToggleDesc"))}
       <div class="path-line" style="margin-top:6px">
@@ -239,6 +241,7 @@ function renderMac(s) {
         ${toggle(s.hot_switch, "actions.toggleBehavior('hot')", t("s.hotSwitch"), t("s.hotSwitchDesc"))}
         ${toggle(s.activity_probe, "actions.toggleBehavior('probe')", t("s.activityProbe"), t("s.activityProbeDesc"))}
         ${toggle(s.claim_at_effective, "actions.toggleBehavior('atm')", t("s.claimAtEffective"), t("s.claimAtEffectiveDesc"))}
+      ${toggle(s.claim_schedule, "actions.toggleBehavior('sch')", t("s.claimSchedule"), t("s.claimScheduleDesc"))}
       </div>
 
       <div class="s-group-label">${t("mac.auth")}</div>

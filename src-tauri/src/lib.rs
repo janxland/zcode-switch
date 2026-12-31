@@ -11,6 +11,7 @@ mod oauth;
 mod probe;
 mod quota;
 mod risk;
+mod schedule;
 mod store;
 mod zcrypto;
 
@@ -1258,6 +1259,7 @@ async fn set_behavior(
     auto_claim: Option<bool>,
     activity_probe: Option<bool>,
     claim_at_effective: Option<bool>,
+    claim_schedule: Option<bool>,
 ) -> Result<(), String> {
     let _guard = store_guard();
     let paths = Paths::detect();
@@ -1279,6 +1281,9 @@ async fn set_behavior(
     }
     if let Some(v) = claim_at_effective {
         s.claim_at_effective = Some(v);
+    }
+    if let Some(v) = claim_schedule {
+        s.claim_schedule = Some(v);
     }
     save_settings(&paths, &s)?;
     app.state::<activity::ActivityProbe>().set_enabled(s.activity_probe());
@@ -1692,6 +1697,7 @@ pub fn run() {
             let paths = Paths::detect();
             app.state::<activity::ActivityProbe>().set_enabled(store::load_settings(&paths).activity_probe());
             activity::start(app.handle().clone(), paths);
+            schedule::start(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())

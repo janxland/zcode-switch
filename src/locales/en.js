@@ -145,6 +145,8 @@ export const en = {
   "s.activityProbeDesc": "Checks saved accounts when enabled, then checks them periodically. Checks continue when the window is minimized or closed to the tray. Activity checks are read-only.",
   "s.claimAtEffective": "Auto-claim when effective",
   "s.claimAtEffectiveDesc": "Off by default and independent of Auto claim. Tries one claim 5–30s after the activity is due; sends no request when nothing is claimable; a verification window appears when manual captcha is required",
+  "s.claimSchedule": "Scheduled weekend claim",
+  "s.claimScheduleDesc": "When on, refreshes all accounts and claims any claimable plan automatically at 21:00 and 00:00 Beijing time (official drop times daily); captcha is solved silently and a verification window appears when manual verification is needed",
   "act.startReminder": "\"{name}\": {title} has started",
   "act.effectiveReminder": "\"{name}\": {title} is now effective",
   "m.refreshClaimDone": "Refreshed {n} accounts — {k} with claimable plans",

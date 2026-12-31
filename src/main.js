@@ -965,6 +965,7 @@ async function runClaimTargets(targets, source) {
       if (autoAbortRequested) break;
       if (source === "auto" && !state?.auto_claim) break;
       if (source === "effective" && !state?.claim_at_effective) break;
+      if (source === "schedule" && !state?.claim_schedule) break;
       const id = t.accountId;
       const plan = t.plan;
       try {
@@ -1002,6 +1003,7 @@ async function runClaimTargets(targets, source) {
     logProbe(`claim round(${source}) claimed=${roundClaimed} skipped=${roundSkipped}`);
     if (!uiLocked()) render();
   }
+  return { claimed: roundClaimed, skipped: roundSkipped };
 }
 
 async function autoClaimTick() {
@@ -2064,6 +2066,67 @@ listen("oauth://done", (ev) => {
 
 listen("activity-probe-updated", () => {
   syncActivityProbe().then(() => { if (!uiLocked()) render(); });
+});
+
+// ---- 周末福利定时领取（北京时间 21:00 / 00:00 批次）----
+// Rust 侧 schedule.rs 按整点发 `claim-schedule` 节拍（与前端定时器是否被节流无关）；
+// 这里收到节拍后对每个账号刷新可领套餐并立即尝试领取，直到全部领到/无货/重试预算用完。
+const SCHED_MAX_PASSES = 10;
+const SCHED_MAX_IDLE_PASSES = 4;
+let schedState = { slot: null, passes: 0, idle: 0, running: false, claimed: 0 };
+
+async function scheduledClaimTick(ev) {
+  if (!state?.claim_schedule) return;
+  if (schedState.running) return;
+  if (claimActive || claimAllRunning || refreshClaim.running || autoClaimRunning) return;
+  const slot = String(ev?.slot || "");
+  if (!slot) return;
+  if (schedState.slot !== slot) {
+    schedState = { slot, passes: 0, idle: 0, running: false, claimed: 0 };
+  }
+  if (schedState.passes >= SCHED_MAX_PASSES || schedState.idle >= SCHED_MAX_IDLE_PASSES) return;
+  schedState.running = true;
+  let passClaimable = 0;
+  let passClaimed = 0;
+  try {
+    for (const a of state.accounts || []) {
+      if (!state?.claim_schedule || autoAbortRequested) break;
+      try {
+        // 非 force：尊重账号风控冷却（冷却中直接报错跳过，不发上游请求）
+        const r = await invokeWithTimeout("claim_refresh", { id: a.id, force: false });
+        claimable[a.id] = { plans: r.plans || [], err: null, busy: false };
+        noteVersion(r.version);
+        noteDiag(r.diag);
+        await fetchClaimed(a.id);
+      } catch (e) {
+        logProbe(`schedule refresh ${a.id.slice(0, 8)} ${stripErr(e).slice(0, 80)}`);
+        continue;
+      }
+      const targets = autoTargets().filter((t) => t.accountId === a.id);
+      passClaimable += targets.length;
+      if (targets.length) {
+        try {
+          const out = await runClaimTargets(targets, "schedule");
+          passClaimed += out?.claimed || 0;
+          schedState.claimed += out?.claimed || 0;
+        } catch (e) {
+          logProbe(`schedule claim ${a.id.slice(0, 8)} ${stripErr(e).slice(0, 80)}`);
+        }
+      }
+      if (!uiLocked()) render();
+    }
+  } finally {
+    schedState.passes++;
+    if (passClaimable === 0 && passClaimed === 0) schedState.idle++;
+    else schedState.idle = 0;
+    schedState.running = false;
+    logProbe(`schedule pass slot=${slot} n=${schedState.passes} idle=${schedState.idle} claimable=${passClaimable} claimed=${passClaimed} total=${schedState.claimed}`);
+    if (!uiLocked()) render();
+  }
+}
+
+listen("claim-schedule", (ev) => {
+  scheduledClaimTick(ev?.payload).catch((e) => logProbe("schedule tick: " + stripErr(e)));
 });
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) syncActivityProbe().then(() => { if (!uiLocked()) render(); });
