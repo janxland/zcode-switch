@@ -394,6 +394,39 @@ async function fetchClaimedHint(id) {
 
 const accountName = (id) => (state?.accounts || []).find((a) => a.id === id)?.name || id;
 
+/// 下一次官方福利批次（北京时间 21:00 / 00:00），返回 UTC 毫秒时间戳。
+function nextBeijingSlot(now = Date.now()) {
+  const bj = new Date(now + 8 * 3600 * 1000);
+  const y = bj.getUTCFullYear();
+  const mo = bj.getUTCMonth();
+  const d = bj.getUTCDate();
+  const out = [];
+  for (const addDay of [0, 1]) {
+    const base = Date.UTC(y, mo, d + addDay);
+    for (const [h, m] of [[21, 0], [0, 0]]) {
+      const t = base + h * 3600 * 1000 + m * 60 * 1000 - 8 * 3600 * 1000;
+      if (t > now) out.push(t);
+    }
+  }
+  out.sort((a, b) => a - b);
+  return out[0] ?? null;
+}
+function fmtBeijingSlot(ms) {
+  if (ms == null) return "";
+  const bj = new Date(ms + 8 * 3600 * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}`;
+}
+function schedulePillTitle(s) {
+  const bits = [t("btn.claimScheduleTitle")];
+  if (s?.claim_schedule) {
+    const next = nextBeijingSlot();
+    if (next != null) bits.push(t("m.schedNext", { time: fmtBeijingSlot(next) }));
+    if (typeof schedState !== "undefined" && schedState.running) bits.push(t("m.schedRunning"));
+  }
+  return esc(bits.join(" · "));
+}
+
 function autoPillTitle(s) {
   const bits = [t("btn.autoClaimTitle")];
   if (autoClaimRunning) bits.push(t(s.auto_claim ? "m.autoClaimRound" : "m.autoClaimStopping"));
@@ -454,13 +487,13 @@ const actions = {
     });
   },
 
-  async reorderAccounts(fromId, toId) {
+  async reorderAccounts(fromId, toId, after = false) {
     if (busy || uiLocked() || fromId === toId || !state) return;
     const ids = state.accounts.map((a) => a.id);
     const from = ids.indexOf(fromId);
     if (from < 0 || !ids.includes(toId)) return;
     ids.splice(from, 1);
-    ids.splice(ids.indexOf(toId), 0, fromId);
+    ids.splice(ids.indexOf(toId) + (after ? 1 : 0), 0, fromId);
     await guard(async () => {
       await invoke("reorder_accounts", { ids });
       await refresh();
@@ -834,6 +867,22 @@ const actions = {
       }
     } catch (e) { toast(stripErr(e), "err"); }
     finally { autoToggleBusy = false; }
+  },
+
+  async toggleClaimSchedule() {
+    if (!state) return;
+    const next = !state.claim_schedule;
+    await guard(async () => {
+      await invoke("set_behavior", { claimSchedule: next });
+      await refresh();
+      render();
+      if (next) {
+        const slot = fmtBeijingSlot(nextBeijingSlot());
+        toast(t("m.schedOn"), "ok", t("m.schedOnDetail", { time: slot }));
+      } else {
+        toast(t("m.schedOff"));
+      }
+    });
   },
 };
 
@@ -1754,7 +1803,7 @@ function accountRowHtml(a) {
     ? t("m.refreshCooldownSec", { n: rowCd })
     : t("btn.acctRefreshTitle");
   return `
-  <div class="row${isActive ? " active" : ""}" data-id="${a.id}" draggable="true">
+  <div class="row${isActive ? " active" : ""}" data-id="${a.id}">
     <div class="row-top">
       <span class="notch" style="background:${notchColor(a.id)}"></span>
       <span class="drag-handle" title="${esc(t("m.dragSort"))}" aria-label="${esc(t("m.dragSort"))}">${ic("grip", 14)}</span>
@@ -1896,6 +1945,16 @@ function renderInner() {
         <span class="toggle${s.auto_claim ? " on" : ""}" aria-hidden="true"><span class="knob"></span></span>
         ${t("btn.autoClaim")}
       </button>`;
+  const schedOn = !!s.claim_schedule;
+  const schedNext = schedOn ? fmtBeijingSlot(nextBeijingSlot()) : "";
+  const schedPill = `
+      <button class="tog-inline sched${schedOn ? " on" : ""}${schedState.running ? " running" : ""}"
+        role="switch" aria-checked="${schedOn}" aria-label="${esc(t("btn.claimSchedule"))}"
+        title="${schedulePillTitle(s)}"
+        click="actions.toggleClaimSchedule()">
+        <span class="toggle${schedOn ? " on" : ""}" aria-hidden="true"><span class="knob"></span></span>
+        ${esc(t("btn.claimSchedule"))}${schedNext ? `<span class="sched-next">${esc(schedNext)}</span>` : ""}
+      </button>`;
   const addBtn = `<button class="btn-ghost has-ic" click="actions.addAccount()" title="${t("btn.addAccountTitle")}">${ic("userPlus", 16)} ${t("btn.addAccount")}</button>`;
   const zcodeBtn = s.zcode_running
     ? `<button class="btn-ghost has-ic" click="actions.askKill()" title="${t("btn.killZcode")}">${ic("power", 16)} ${t("btn.killZcode")}</button>`
@@ -1918,6 +1977,7 @@ function renderInner() {
         ${zcodeBtn}
       </nav>
       <div class="sb-foot">
+        ${schedPill}
         ${autoToggle}
         <button class="btn-ghost has-ic sb-settings" click="actions.openSettings()">${ic("sliders", 16)} ${t("common.settings")}</button>
       </div>
@@ -1946,6 +2006,7 @@ function renderInner() {
       ${claimAllBtn}
       ${refreshBtn}
       ${activityBtn}
+      ${schedPill}
       ${autoToggle}
       ${addBtn}
       ${zcodeBtn}

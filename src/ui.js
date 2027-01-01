@@ -59,11 +59,14 @@ function runAttr(expr, event) {
   }
 }
 
-// 账号行拖拽排序：单一委派入口，不绑定逐行监听器
+// 账号行拖拽排序：单一委派入口，不绑定逐行监听器。
+// 使用 pointer 事件（按住左侧手柄拖动）而不是 HTML5 原生 DnD：
+// WKWebView 原生拖放容易因 dragstart 被输入控件/滚动接管而整段失效，pointer 实现稳定且能实时显示落点。
 let dragId = null;
 let dropTargetId = null;
+let dropAfter = false;
 
-/// 拖拽进行中：调用方应暂缓整页重建（innerHTML 替换会中断 WebKit 拖拽会话）
+/// 拖拽进行中：调用方应暂缓整页重建（innerHTML 替换会中断拖拽会话）
 export function isDraggingRow() {
   return dragId !== null;
 }
@@ -71,16 +74,18 @@ export function isDraggingRow() {
 function clearDragMarks() {
   dragId = null;
   dropTargetId = null;
+  dropAfter = false;
   document.querySelectorAll(".row.dragging, .row.drop-target").forEach((el) => {
-    el.classList.remove("dragging", "drop-target");
+    el.classList.remove("dragging", "drop-target", "drop-above", "drop-below");
   });
 }
 
 function commitDrag() {
   const from = dragId;
   const to = dropTargetId;
+  const after = dropAfter;
   clearDragMarks();
-  if (from && to && from !== to) window.actions?.reorderAccounts(from, to);
+  if (from && to && from !== to) window.actions?.reorderAccounts(from, to, after);
   setTimeout(() => window.__zswFlushRender?.(), 0);
 }
 
@@ -102,37 +107,60 @@ export function installDelegation() {
     runAttr(el.getAttribute("blur") || "", e);
   }, true);
 
-  document.addEventListener("dragstart", (e) => {
-    const row = e.target.closest('.row[draggable="true"]');
+  document.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const handle = e.target.closest(".drag-handle");
+    if (!handle) return;
+    const row = handle.closest(".row[data-id]");
     if (!row) return;
+    e.preventDefault();
     dragId = row.dataset.id;
     dropTargetId = null;
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", dragId || "");
+    dropAfter = false;
     row.classList.add("dragging");
+    try { handle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
   });
-  // WebKit/WKWebView 要求 dragenter 与 dragover 同时 preventDefault，否则不会触发 drop
-  const allowDrop = (e) => {
+
+  document.addEventListener("pointermove", (e) => {
     if (!dragId) return;
-    const row = e.target.closest('.row[draggable="true"]');
-    if (!row || row.dataset.id === dragId) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-    dropTargetId = row.dataset.id;
-    document.querySelectorAll(".row.drop-target").forEach((el) => el.classList.remove("drop-target"));
-    row.classList.add("drop-target");
+    const rows = [...document.querySelectorAll(".list .row[data-id]")].filter((r) => r.dataset.id !== dragId);
+    let best = null;
+    let bestDist = Infinity;
+    let bestAfter = false;
+    for (const r of rows) {
+      const rc = r.getBoundingClientRect();
+      if (e.clientY < rc.top || e.clientY > rc.bottom) continue;
+      best = r;
+      bestAfter = e.clientY > rc.top + rc.height / 2;
+      bestDist = 0;
+      break;
+    }
+    if (!best) {
+      for (const r of rows) {
+        const rc = r.getBoundingClientRect();
+        const mid = rc.top + rc.height / 2;
+        const dist = Math.abs(e.clientY - mid);
+        if (dist < bestDist) { best = r; bestDist = dist; bestAfter = e.clientY > mid; }
+      }
+    }
+    document.querySelectorAll(".row.drop-target").forEach((el) => el.classList.remove("drop-target", "drop-above", "drop-below"));
+    if (best) {
+      dropTargetId = best.dataset.id;
+      dropAfter = bestAfter;
+      best.classList.add("drop-target", bestAfter ? "drop-below" : "drop-above");
+    } else {
+      dropTargetId = null;
+    }
+  });
+
+  const finish = (commit) => {
+    if (!dragId) return;
+    if (commit) commitDrag(); else clearDragMarks();
+    setTimeout(() => window.__zswFlushRender?.(), 0);
   };
-  document.addEventListener("dragenter", allowDrop);
-  document.addEventListener("dragover", allowDrop);
-  document.addEventListener("drop", (e) => {
-    if (!dragId) return;
-    e.preventDefault();
-    const row = e.target.closest('.row[draggable="true"]');
-    if (row?.dataset.id) dropTargetId = row.dataset.id;
-    commitDrag();
-  });
-  // WKWebView 下 dragend 可能先于 drop：用最后悬停目标兜底提交
-  document.addEventListener("dragend", commitDrag);
+  document.addEventListener("pointerup", () => finish(true));
+  document.addEventListener("pointercancel", () => finish(false));
+  document.addEventListener("pointerleave", () => finish(false));
 }
 
 export function openConfirmModal(m) {

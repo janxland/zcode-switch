@@ -247,6 +247,9 @@ input:focus-visible,
 .row.active { border-color: #3b4a3d; background: #1d241f; }
 .row.dragging { opacity: .45; }
 .row.drop-target { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }
+.row.drop-above { box-shadow: 0 -2px 0 var(--amber), 0 0 0 1px var(--amber); }
+.row.drop-below { box-shadow: 0 2px 0 var(--amber), 0 0 0 1px var(--amber); }
+.drag-handle { touch-action: none; }
 
 .drag-handle {
   display: inline-flex;
@@ -459,6 +462,7 @@ input:focus-visible,
 }
 .tog-inline.on .toggle { background: rgba(232, 163, 61, .25); }
 .tog-inline.running { animation: tog-pulse 1.6s ease-in-out infinite; }
+.tog-inline .sched-next { font-size: 11px; opacity: .72; margin-left: 2px; font-variant-numeric: tabular-nums; }
 @keyframes tog-pulse {
   0%, 100% { box-shadow: 0 0 6px rgba(232, 163, 61, .18); }
   50%      { box-shadow: 0 0 14px rgba(232, 163, 61, .42); }

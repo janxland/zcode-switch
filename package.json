@@ -1,7 +1,7 @@
 {
   "name": "zcode-switch",
   "private": true,
-  "version": "1.7.10-Z.EMAIL",
+  "version": "1.7.11-Z.EMAIL",
   "type": "module",
   "scripts": {
     "dev": "vite",
